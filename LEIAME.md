@@ -63,5 +63,5 @@ Robô de atendimento e CRM pelo WhatsApp. Ele roda na Cloudflare (servidor, banc
 - **Cloudflare (plano grátis):** cobre o servidor, o banco D1, a tarefa automática que roda a cada minuto e a IA (cota diária grátis de "neurons", a unidade de consumo deles). Quando a cota do dia acaba, o robô continua com as respostas prontas e passa as perguntas abertas para você. Nada é cobrado sem você ativar um plano pago.
 
 ## Testes
-- `node teste/motor.test.mjs`: 19 testes das regras e da assinatura do webhook.
-- `python3 teste/integracao.py`: 39 verificações ponta a ponta. Roda contra o `wrangler dev`, o servidor de teste no próprio computador.
+- `node teste/motor.test.mjs`: 22 testes das regras e da assinatura do webhook.
+- `python3 teste/integracao.py`: 46 verificações ponta a ponta. Roda contra o `wrangler dev`, o servidor de teste no próprio computador.

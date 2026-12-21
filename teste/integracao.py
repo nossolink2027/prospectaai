@@ -98,6 +98,22 @@ req('POST', '/api/sugestoes', {'pergunta': 'tem fidelidade?', 'resposta': '...',
 sid = req('GET', '/api/sugestoes')[1]['sugestoes'][0]['id']; req('POST', '/api/sugestoes/decidir', {'id': sid, 'aprovar': True})
 ver('sugestão aprovada vira regra no rascunho', 'cancela quando quiser' in req('GET', '/api/treino')[1]['rascunho']['regras'])
 ver('modo real sem credenciais é recusado', req('POST', '/api/config', {'modo': 'real'})[0] == 400)
+# 12) lead quente, modos de atendimento, painel, fluxo
+r = sim('5531900000030', 'Lia', 'oi', 'ev-30'); r = sim('5531900000030', 'Lia', 'gostei, como pago?', 'ev-31')
+d = contato('5531900000030')
+ver('lead quente → Negociação + aviso 🔥', r['regra'] == 'fluxo:Lead quente' and d['contato']['etapa'] == 'negociacao' and any('Lead quente' in a['texto'] for a in req('GET', '/api/avisos')[1]['avisos']), r)
+req('POST', '/api/config', {'atendimento': 'leads'})
+ver('só leads: contato comum é ignorado', sim('5531900000031', 'Zé', 'oi', 'ev-32')['regra'] == 'fora-dos-leads')
+ver('só leads: veio de anúncio é atendido', sim('5531900000032', 'Bel', 'oi', 'ev-33', True)['regra'] == 'saudacao')
+req('POST', '/api/config', {'atendimento': 'desligado'})
+ver('robô desligado não responde', sim('5531900000033', 'Rui', 'oi', 'ev-34', True)['regra'] == 'desligado')
+req('POST', '/api/config', {'atendimento': 'todos'})
+p_ = req('GET', '/api/painel')[1]
+ver('painel com números', p_['total'] >= 5 and p_['atendimentos']['hoje'] >= 5 and p_['anuncio'] >= 1 and any(e['etapa'] == 'negociacao' for e in p_['etapas']), p_)
+t = req('GET', '/api/treino')[1]['rascunho']; t['fluxo'].append({'nome': 'Agenda', 'ativo': True, 'palavras': 'agenda online', 'respostas': 'Tem sim! Quer ver?', 'midia': '', 'etapa': 'demo', 'depois': 'continuar'})
+req('POST', '/api/treino', {'fluxo': t['fluxo']})
+ver('salvar fluxo não apaga o resto do treino', 'Único' in req('GET', '/api/treino')[1]['rascunho']['planos'])
+ver('regra nova funciona no simulador', req('POST', '/api/simular', {'mensagem': 'tem agenda online?', 'historico': [{'direcao': 'out', 'texto': 'Oi'}]})[1]['regra'] == 'fluxo:Agenda')
 # 11) espera antes de responder
 req('POST', '/api/config', {'espera_min': 120, 'espera_max': 120})
 sim('5531900000020', 'Duda', 'oi', 'ev-20')

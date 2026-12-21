@@ -12,6 +12,8 @@ async function api(caminho, corpo, opc = {}) {
 function toast(t) { const el = $('#toast'); el.textContent = t; el.hidden = false; clearTimeout(toast.t); toast.t = setTimeout(() => el.hidden = true, 3200); }
 const hora = iso => { const d = new Date(iso); return d.toLocaleDateString('pt-BR', { day: '2-digit', month: '2-digit' }) + ' ' + d.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }); };
 const ETAPA_NOME = { novo: 'Novo', conversa: 'Em conversa', demo: 'Demonstração', negociacao: 'Negociação', fechou: 'Fechou', perdido: 'Perdido' };
+const ETAPA_OPC = (sel = '') => `<option value="">Não mudar</option>${Object.entries({ novo: 'Novo', conversa: 'Em conversa', demo: 'Demonstração', negociacao: 'Negociação', fechou: 'Fechou', perdido: 'Perdido' }).map(([k, v]) => `<option value="${k}"${k === sel ? ' selected' : ''}>${v}</option>`).join('')}`;
+const nomeRegra = r => r && r.startsWith('fluxo:') ? 'regra: ' + r.slice(6) : (REGRA_NOME[r] || r);
 const REGRA_NOME = { saudacao: 'saudação', saudacao2: 'saudação', video: 'vídeo', preco: 'preço', ia: 'IA', humano: 'chamou você', encerrar: 'pediu para sair' };
 let estado = { modo: 'teste', contatos: [], aberto: null };
 
@@ -28,15 +30,17 @@ async function inicia() {
   $('#selo').textContent = eu.modo === 'real' ? 'Modo real' : 'Modo teste (nada é enviado)';
   $('#selo').className = 'selo' + (eu.modo === 'real' ? ' real' : '');
   $('#btSimMsg').hidden = false;
-  carregaContatos();
+  $('#atend').value = eu.atendimento || 'todos';
+  carregaContatos(); carregaPainel();
 }
 
 /* ---------- abas ---------- */
 $('#abas').onclick = e => {
   const b = e.target.closest('button'); if (!b) return;
   $$('#abas button').forEach(x => x.classList.toggle('on', x === b));
-  $$('.aba').forEach(s => s.hidden = s.id !== b.dataset.aba);
-  ({ treinar: carregaTreino, midias: carregaMidias, conexao: carregaConexao, ajustes: carregaAjustes }[b.dataset.aba] || carregaContatos)();
+  const alvo = b.dataset.aba === 'painel' ? 'painel-aba' : b.dataset.aba;
+  $$('.aba').forEach(s => s.hidden = s.id !== alvo);
+  ({ painel: carregaPainel, fluxo: carregaFluxo, treinar: carregaTreino, midias: carregaMidias, conexao: carregaConexao, ajustes: carregaAjustes }[b.dataset.aba] || carregaContatos)();
 };
 
 /* ---------- Kanban ---------- */
@@ -44,6 +48,8 @@ async function carregaContatos() {
   try {
     const d = await api('/api/contatos');
     estado.contatos = d.contatos; $('#nAvisos').textContent = d.avisos || '';
+    if (estado.avisos !== undefined && d.avisos > estado.avisos && window.Notification?.permission === 'granted') new Notification('Prospecta', { body: 'Novo aviso: um lead precisa de você.' });
+    estado.avisos = d.avisos;
     desenhaKanban(d.etapas);
   } catch {}
 }
@@ -81,7 +87,7 @@ async function abreConversa(id) {
     <p class="sub" style="margin:6px 0 0">${c.bot_ativo ? '🤖 O robô está respondendo.' : '🙋 Você está atendendo: o robô não responde até você devolver.'}</p>
   </div>
   <div class="chat" id="chat">${d.mensagens.map(m => `<div class="msg ${m.direcao} ${m.autor === 'robo' ? 'robo' : ''}">${esc(m.texto)}
-    <small>${m.autor === 'robo' ? '🤖 robô' + (m.regra ? ' · ' + esc(REGRA_NOME[m.regra] || m.regra) : '') : m.autor === 'humano' ? '🙋 você' : ''} ${hora(m.criado_em)}</small>
+    <small>${m.autor === 'robo' ? '🤖 robô' + (m.regra ? ' · ' + esc(nomeRegra(m.regra)) : '') : m.autor === 'humano' ? '🙋 você' : ''} ${hora(m.criado_em)}</small>
     ${m.autor === 'robo' && m.tipo === 'texto' ? `<button class="lnk cor" data-cor="${m.id}">Corrigir resposta</button>` : ''}</div>`).join('') || '<p class="sub">Sem mensagens ainda.</p>'}
     ${d.pendentes.map(e => `<p class="sub">${e.status === 'pendente' && e.enviar_em && Date.parse(e.enviar_em) > Date.now() ? `⏳ Robô vai responder (${esc(e.tipo)}) às ${new Date(e.enviar_em).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}` : `Envio de ${esc(e.tipo)}: <span class="st ${e.status}">${esc(e.status)}</span> ${esc(e.erro)}`}</p>`).join('')}</div>
   ${c.optout ? '' : `<form class="enviar" data-env><input name="t" placeholder="Escreva sua mensagem" autocomplete="off"><button class="bt">Enviar</button></form>
@@ -142,13 +148,75 @@ $('#btSimMsg').onclick = () => modal(`<h2>Simular mensagem recebida</h2><p class
   <label class="ck"><input type="checkbox" name="an" checked> Veio de anúncio</label><label>Campanha</label><input name="camp" value="Teste - nail designers">
   <label>Id do evento (repita para testar evento duplicado)</label><input name="ev" placeholder="opcional">`, async f => {
   const r = await api('/api/teste/mensagem', { telefone: f.tel.value, nome: f.nome.value, texto: f.txt.value, anuncio: f.an.checked, campanha: f.camp.value, evento_id: f.ev.value });
-  toast(r.duplicado ? 'Evento repetido: ignorado, nada duplicou ✅' : 'Robô: ' + (REGRA_NOME[r.regra] || r.regra) + ' (responde após a espera configurada)'); carregaContatos();
+  toast(r.duplicado ? 'Evento repetido: ignorado, nada duplicou ✅' : 'Robô: ' + nomeRegra(r.regra) + ' (responde após a espera configurada)'); carregaContatos();
 }, 'Simular');
 $('#btAvisos').onclick = async () => {
   const d = await api('/api/avisos');
   modal(`<h2>Avisos</h2>${d.avisos.map(a => `<div class="aviso ${a.lido ? '' : 'novo'}">${esc(a.texto)}<br><small class="sub">${hora(a.criado_em)}</small></div>`).join('') || '<p class="sub">Nenhum aviso.</p>'}`,
     async () => { await api('/api/avisos/lidos', {}); $('#nAvisos').textContent = ''; }, 'Marcar como lidos');
 };
+
+/* ---------- chave do atendimento ---------- */
+$('#atend').onchange = async e => { try { await api('/api/config', { atendimento: e.target.value }); toast({ todos: 'Robô responde todos', leads: 'Robô responde só seus leads (anúncio ou cadastrados)', desligado: 'Robô desligado: ninguém recebe resposta automática' }[e.target.value]); } catch (x) { toast(x.message); } };
+
+/* ---------- Painel (dashboard) ---------- */
+async function carregaPainel() {
+  const d = await api('/api/painel'), et = Object.fromEntries(d.etapas.map(x => [x.etapa, x.n])), maior = Math.max(1, ...d.etapas.map(x => x.n));
+  const r = d.respostas_30d;
+  $('#dash').innerHTML = `${d.teste ? '<p class="dica">Modo teste: os números incluem os contatos simulados.</p>' : ''}
+    <div class="kpis">
+      <div class="kpi"><b>${d.atendimentos.hoje}</b><span>atendimentos hoje</span></div>
+      <div class="kpi"><b>${d.atendimentos.semana}</b><span>na semana</span></div>
+      <div class="kpi"><b>${d.atendimentos.mes}</b><span>no mês</span></div>
+      <div class="kpi"><b>${d.fechou}</b><span>vendas fechadas (${d.taxa}% dos leads)</span></div>
+      <div class="kpi q"><b>${d.esperando}</b><span>esperando você responder</span></div>
+      <div class="kpi"><b>${d.anuncio}</b><span>vieram de anúncio</span></div>
+    </div>
+    <div class="duas"><div class="cartao"><h2>Funil</h2>${Object.entries(ETAPA_NOME).map(([k, v]) => `<div class="barra2"><span>${v}</span><i style="width:${Math.round((et[k] || 0) / maior * 60)}%"></i><em>${et[k] || 0}</em></div>`).join('')}
+      <p class="sub">${d.novos.hoje} novos hoje · ${d.novos.semana} na semana · ${d.saiu} pediram para sair</p></div>
+    <div class="cartao"><h2>🔥 Leads quentes</h2>${d.quentes.map(q => `<div class="aviso"><button class="lnk" data-abre="${esc(q.contato_id)}">${esc(q.texto)}</button><br><small class="sub">${hora(q.criado_em)}</small></div>`).join('') || '<p class="sub">Nenhum ainda.</p>'}
+      <h3>Respostas nos últimos 30 dias</h3><p class="sub">🤖 Respostas prontas: ${r.robo || 0} · ✨ IA: ${r.ia || 0} · 🙋 Você: ${r.humano || 0}</p>
+      ${window.Notification && Notification.permission !== 'granted' ? '<button class="bt sec" id="btNotif">Ativar notificações neste computador</button>' : ''}</div></div>`;
+  $('#btNotif')?.addEventListener('click', async () => { await Notification.requestPermission(); carregaPainel(); });
+}
+$('#dash').onclick = e => { const id = e.target.dataset.abre; if (id) abreConversa(id); };
+
+/* ---------- Fluxo (regras automáticas) ---------- */
+let fluxo = [];
+const MIDIA_NOME = { '': 'nada', video: 'vídeo', voz: 'seu áudio', apresentacao: 'apresentação' };
+async function carregaFluxo() {
+  fluxo = (await api('/api/treino')).rascunho.fluxo || [];
+  $('#regras').innerHTML = fluxo.map((f, i) => `<div class="cartao regra"><label class="ck" style="margin:2px 0"><input type="checkbox" data-liga="${i}"${f.ativo ? ' checked' : ''}></label>
+    <div><b>${esc(f.nome)}</b>${f.quente ? ' <span class="tag h">🔥 lead quente</span>' : ''}
+    <p class="sub">Quando disser: ${esc(f.palavras)}</p><p class="sub">Responde: ${esc((f.respostas || '').split('\n')[0])}${(f.respostas || '').includes('\n') ? ' (+ outras versões)' : ''}</p>
+    <p class="sub">Envia junto: ${MIDIA_NOME[f.midia || '']} · Etapa: ${f.etapa ? ETAPA_NOME[f.etapa] : 'não muda'} · Depois: ${f.depois === 'humano' ? 'chama você' : 'robô continua'}</p></div>
+    <div><button class="lnk" data-edita="${i}">Editar</button><br><button class="lnk" data-tira="${i}">Apagar</button></div></div>`).join('') || '<p class="sub">Nenhuma regra ainda.</p>';
+}
+const salvaFluxo = async () => { await api('/api/treino', { fluxo }); carregaFluxo(); toast('Salvo no rascunho. Teste no simulador e publique.'); };
+function editaRegra(i) {
+  const f = i === undefined ? { nome: '', ativo: true, palavras: '', respostas: '', midia: '', etapa: '', depois: 'continuar', quente: false } : fluxo[i];
+  modal(`<h2>${i === undefined ? 'Nova regra' : 'Editar regra'}</h2>
+    <label>Nome</label><input name="nome" value="${esc(f.nome)}" required placeholder="Ex.: Pergunta sobre agenda">
+    <label>Quando a pessoa disser (palavras ou frases, separadas por vírgula)</label><textarea name="pal" required>${esc(f.palavras)}</textarea>
+    <label>Responder (uma versão por linha; o robô sorteia). Use {, nome} para o nome</label><textarea name="resp">${esc(f.respostas)}</textarea>
+    <label>Enviar junto</label><select name="midia">${Object.entries(MIDIA_NOME).map(([k, v]) => `<option value="${k}"${k === (f.midia || '') ? ' selected' : ''}>${v}</option>`).join('')}</select>
+    <label>Mover para a etapa</label><select name="etapa">${ETAPA_OPC(f.etapa)}</select>
+    <label>Depois</label><select name="dep"><option value="continuar">Robô continua atendendo</option><option value="humano"${f.depois === 'humano' ? ' selected' : ''}>Pausar o robô e me chamar</option></select>
+    <label class="ck"><input type="checkbox" name="q"${f.quente ? ' checked' : ''}> Avisar como 🔥 lead quente</label>`, async fm => {
+    const nova = { nome: fm.nome.value, ativo: f.ativo, palavras: fm.pal.value, respostas: fm.resp.value, midia: fm.midia.value, etapa: fm.etapa.value, depois: fm.dep.value, quente: fm.q.checked };
+    if (!nova.respostas.trim() && !nova.midia) throw new Error('Coloque uma resposta ou uma mídia.');
+    if (i === undefined) fluxo.push(nova); else fluxo[i] = nova;
+    await salvaFluxo();
+  });
+}
+$('#btRegra').onclick = () => editaRegra();
+$('#regras').onclick = async e => {
+  const d = e.target.dataset;
+  if (d.edita !== undefined) editaRegra(+d.edita);
+  if (d.tira !== undefined && confirm('Apagar esta regra?')) { fluxo.splice(+d.tira, 1); await salvaFluxo(); }
+};
+$('#regras').onchange = async e => { const i = e.target.dataset.liga; if (i !== undefined) { fluxo[+i].ativo = e.target.checked; await salvaFluxo(); } };
+$('#btPubFluxo').onclick = async () => { await api('/api/treino/publicar', {}); toast('Publicado: já vale nas conversas'); };
 
 /* ---------- Treinar atendente ---------- */
 const CAMPOS = [
@@ -181,7 +249,7 @@ $('#fTreino').onsubmit = async e => {
 };
 let simHist = [];
 function desenhaSim() {
-  $('#simChat').innerHTML = simHist.map((m, i) => `<div class="msg ${m.direcao} ${m.direcao === 'out' ? 'robo' : ''}">${esc(m.texto)}${m.regra ? `<small>🤖 ${esc(REGRA_NOME[m.regra] || m.regra)}${m.motivo ? ' · ' + esc(m.motivo) : ''}</small>` : ''}
+  $('#simChat').innerHTML = simHist.map((m, i) => `<div class="msg ${m.direcao} ${m.direcao === 'out' ? 'robo' : ''}">${esc(m.texto)}${m.regra ? `<small>🤖 ${esc(nomeRegra(m.regra))}${m.motivo ? ' · ' + esc(m.motivo) : ''}</small>` : ''}
     ${m.direcao === 'out' && m.texto !== '[vídeo]' && m.texto !== '[áudio]' ? `<button class="lnk cor" data-i="${i}">Corrigir resposta</button>` : ''}</div>`).join('');
   $('#simChat').scrollTop = 1e9;
 }
@@ -282,5 +350,5 @@ $('#fCfg').onsubmit = async e => {
 $('#envios').onclick = async e => { const id = e.target.dataset.tenta; if (id && confirm('Reenviar? Confira antes no WhatsApp se não chegou.')) { await api('/api/envios/tentar', { id: +id }); carregaAjustes(); } };
 
 /* ---------- atualização automática ---------- */
-setInterval(() => { if ($('#app').hidden || document.hidden) return; if (estado.aberto) { const i = $('#painel [name=t]'); if ($('#modal').hidden && !(i && (i.value || document.activeElement === i))) abreConversa(estado.aberto); } else if (!$('#conversas').hidden) carregaContatos(); }, 8000);
+setInterval(() => { if ($('#app').hidden || document.hidden) return; if (estado.aberto) { const i = $('#painel [name=t]'); if ($('#modal').hidden && !(i && (i.value || document.activeElement === i))) abreConversa(estado.aberto); } else if (!$('#conversas').hidden) carregaContatos(); else { carregaContatos(); if (!$('#painel-aba').hidden) carregaPainel(); } }, 8000);
 inicia().catch(() => mostraLogin());

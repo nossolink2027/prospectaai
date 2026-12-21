@@ -26,4 +26,7 @@ assert.equal(await assinaturaOk(seg, h(await assina('msg_1', ts, '{"a":1}')), '{
 assert.equal(await assinaturaOk(seg, h(await assina('msg_1', ts, '{"a":1}')), '{"a":2}'), false); ok++; console.log('✓ webhook: corpo alterado é recusado');
 assert.equal(await assinaturaOk(seg, h(await assina('msg_1', ts - 600, '{"a":1}'), ts - 600), '{"a":1}'), false); ok++; console.log('✓ webhook: evento velho (replay) é recusado');
 { const v = new Set(); for (let i = 0; i < 60; i++) v.add(decide('oi', ana, [], T).acoes[0].texto); assert.ok(v.size >= 3); ok++; console.log('✓ primeira mensagem varia entre versões'); }
+t('regra do fluxo: lead quente', () => { const d = decide('beleza, como faço pra assinar?', ana, [{ direcao: 'out' }], T); assert.equal(d.regra, 'fluxo:Lead quente'); assert.ok(d.quente && d.humano); assert.equal(d.etapa, 'negociacao'); });
+t('regra criada por você com mídia', () => { const T2 = { ...T, fluxo: [{ nome: 'Agenda', ativo: true, palavras: 'agenda online', respostas: 'Tem sim{, nome}!', midia: 'video', etapa: 'demo', depois: 'continuar' }] }; const d = decide('vocês têm agenda online?', ana, [{ direcao: 'out' }], T2); assert.equal(d.acoes[0].texto, 'Tem sim, Ana!'); assert.equal(d.acoes[1].tipo, 'video'); assert.ok(!d.pausar); });
+t('regra desligada é ignorada', () => { const T2 = { ...T, fluxo: [{ nome: 'X', ativo: false, palavras: 'agenda online', respostas: 'x' }] }; assert.equal(decide('tem agenda online?', ana, [{ direcao: 'out' }], T2).regra, 'ia'); });
 console.log(`\n${ok} testes ok`);

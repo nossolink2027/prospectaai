@@ -1,6 +1,6 @@
 // Prospecta — robô de atendimento e CRM pelo WhatsApp (Cloudflare Worker + D1 + Workers AI + Orkesio)
 import { SEGURANCA, Erro, resposta, erro, lerJson, agora, mesAtual, hoje, aleatorio, sha256, igual, texto, soDigitos, telefoneOk, assinaturaOk } from './util.js';
-import { decide, pedidoIA, confereIA, separaNome, escolhe, TREINO_PADRAO, FRASES_HUMANO } from './motor.js';
+import { decide, pedidoIA, confereIA, separaNome, escolhe, sem as semAcento, TREINO_PADRAO, FRASES_HUMANO } from './motor.js';
 import * as ork from './orkesio.js';
 import { ESQUEMA } from './esquema.js';
 
@@ -15,7 +15,7 @@ async function garanteEsquema(env) {
 }
 
 const ETAPAS = ['novo', 'conversa', 'demo', 'negociacao', 'fechou', 'perdido'];
-const CFG_PADRAO = { modo: 'teste', ia_ligada: '1', modelo_ia: '@cf/meta/llama-3.3-70b-instruct-fp8-fast', limite_ia_mes: '1500', max_novos_dia: '15', numero_aviso: '', espera_min: '60', espera_max: '300' };
+const CFG_PADRAO = { modo: 'teste', ia_ligada: '1', modelo_ia: '@cf/meta/llama-3.3-70b-instruct-fp8-fast', limite_ia_mes: '1500', max_novos_dia: '15', numero_aviso: '', espera_min: '60', espera_max: '300', atendimento: 'todos' };
 
 /* ---------------- configuração ---------------- */
 async function cfg(env) {
@@ -121,6 +121,9 @@ async function recebe(env, ctx, m) {
     await aviso(env, 'mensagem', `${contato.nome || contato.telefone} (que tinha pedido para sair) mandou mensagem.`, contato.id);
     return { regra: 'optout-silencio' };
   }
+  if (c.atendimento === 'desligado') return { regra: 'desligado' };
+  const ehLead = contato.origem === 'anuncio' || !!contato.autorizou_como || /anuncio/.test(semAcento(m.texto));
+  if (c.atendimento === 'leads' && !ehLead) return { regra: 'fora-dos-leads' };
   if (!contato.bot_ativo) return { regra: 'pausado' };
 
   const hist = await historico(env, contato.id);
@@ -130,8 +133,11 @@ async function recebe(env, ctx, m) {
   else if (d.pausar) upd.push('bot_ativo=0', 'humano_pedido=1');
   if (!d.optout && contato.etapa === 'novo') upd.push("etapa='conversa'");
   if (d.regra === 'video' && ['novo', 'conversa'].includes(contato.etapa)) upd.push("etapa='demo'");
+  if (d.etapa && ETAPAS.includes(d.etapa) && !['fechou', 'perdido'].includes(contato.etapa)) upd.push(`etapa='${d.etapa}'`);
   if (upd.length) await env.DB.prepare(`UPDATE contatos SET ${upd.join(',')} WHERE id=?`).bind(contato.id).run();
-  if (d.humano) await aviso(env, 'humano', `${contato.nome || contato.empresa || contato.telefone} precisa de você${d.motivo ? ` (${d.motivo})` : ''}: "${m.texto.slice(0, 80)}"`, contato.id);
+  const quem = contato.nome || contato.empresa || contato.telefone;
+  if (d.quente) await aviso(env, 'quente', `🔥 Lead quente: ${quem} disse "${m.texto.slice(0, 80)}"`, contato.id);
+  else if (d.humano) await aviso(env, 'humano', `${quem} precisa de você${d.motivo ? ` (${d.motivo})` : ''}: "${m.texto.slice(0, 80)}"`, contato.id);
 
   // espera aleatória antes de responder (parece gente, não robô); várias mensagens saem com intervalo entre elas
   const base = m.evento_id || m.ext_id || aleatorio(8);
@@ -145,7 +151,7 @@ async function recebe(env, ctx, m) {
   });
   await env.DB.batch(stmts);
   if (max === 0) { const p = processaEnvios(env, contato.id); ctx?.waitUntil ? ctx.waitUntil(p) : await p; }
-  if (d.humano && c.numero_aviso && modoReal(env, c)) ctx?.waitUntil?.(ork.envia(env, c.numero_aviso, { tipo: 'texto', texto: `🔔 Prospecta: ${contato.nome || contato.telefone} pediu atendimento humano.` }, `aviso:${base}`).catch(() => {}));
+  if (d.humano && c.numero_aviso && modoReal(env, c)) ctx?.waitUntil?.(ork.envia(env, c.numero_aviso, { tipo: 'texto', texto: d.quente ? `🔥 Prospecta: lead quente! ${quem}: "${m.texto.slice(0, 80)}"` : `🔔 Prospecta: ${quem} pediu atendimento humano.` }, `aviso:${base}`).catch(() => {}));
   return { regra: d.regra, acoes: d.acoes.length };
 }
 
@@ -272,12 +278,33 @@ async function serveMidia(env, id) {
 const API = {
   'GET /api/eu': async (env) => {
     const c = await cfg(env);
-    return resposta({ ok: true, modo: modoReal(env, c) ? 'real' : 'teste', orkesio: ork.configurada(env), ia: !!env.AI });
+    return resposta({ ok: true, modo: modoReal(env, c) ? 'real' : 'teste', atendimento: c.atendimento, orkesio: ork.configurada(env), ia: !!env.AI });
   },
   'POST /api/sair': async (env, req) => {
     const tk = (req.headers.get('Cookie') || '').match(/pp=([a-f0-9]{64})/)?.[1];
     if (tk) await env.DB.prepare('DELETE FROM sessoes WHERE token_hash=?').bind(await sha256(tk)).run();
     return resposta({ ok: true }, 200, { 'Set-Cookie': 'pp=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0' });
+  },
+  'GET /api/painel': async (env) => {
+    const c = await cfg(env), real = modoReal(env, c), filtro = real ? 'AND c.teste=0' : '';
+    const dia = d => new Date(Date.now() - d * 864e5).toISOString();
+    const um = async (sql, ...v) => (await env.DB.prepare(sql).bind(...v).first()).n;
+    const etapas = (await env.DB.prepare(`SELECT etapa, COUNT(*) n FROM contatos c WHERE optout=0 ${filtro} GROUP BY etapa`).all()).results;
+    const ativos = d => um(`SELECT COUNT(DISTINCT m.contato_id) n FROM mensagens m JOIN contatos c ON c.id=m.contato_id WHERE m.direcao='in' AND m.criado_em>=? ${filtro}`, dia(d));
+    const novos = d => um(`SELECT COUNT(*) n FROM contatos c WHERE criado_em>=? ${filtro}`, dia(d));
+    const total = await um(`SELECT COUNT(*) n FROM contatos c WHERE 1=1 ${filtro}`);
+    const fechou = await um(`SELECT COUNT(*) n FROM contatos c WHERE etapa='fechou' ${filtro}`);
+    const autores = (await env.DB.prepare(`SELECT CASE WHEN m.regra='ia' THEN 'ia' ELSE m.autor END quem, COUNT(*) n FROM mensagens m JOIN contatos c ON c.id=m.contato_id WHERE m.direcao='out' AND m.criado_em>=? ${filtro} GROUP BY quem`).bind(dia(30)).all()).results;
+    return resposta({
+      teste: !real, etapas, total, fechou, taxa: total ? Math.round(fechou / total * 1000) / 10 : 0,
+      anuncio: await um(`SELECT COUNT(*) n FROM contatos c WHERE origem='anuncio' ${filtro}`),
+      saiu: await um(`SELECT COUNT(*) n FROM contatos c WHERE optout=1 ${filtro}`),
+      esperando: await um(`SELECT COUNT(*) n FROM contatos c WHERE humano_pedido=1 AND optout=0 ${filtro}`),
+      atendimentos: { hoje: await ativos(1), semana: await ativos(7), mes: await ativos(30) },
+      novos: { hoje: await novos(1), semana: await novos(7), mes: await novos(30) },
+      respostas_30d: Object.fromEntries(autores.map(a => [a.quem, a.n])),
+      quentes: (await env.DB.prepare("SELECT a.texto, a.criado_em, a.contato_id FROM avisos a WHERE a.tipo='quente' ORDER BY a.id DESC LIMIT 5").all()).results,
+    });
   },
   'GET /api/contatos': async (env) => {
     const { results } = await env.DB.prepare('SELECT id,telefone,nome,empresa,origem,campanha,etapa,bot_ativo,humano_pedido,optout,nao_lidas,ultima_msg,teste,atualizado_em FROM contatos ORDER BY atualizado_em DESC LIMIT 500').all();
@@ -341,8 +368,19 @@ const API = {
   },
   'GET /api/treino': async (env) => { const c = await cfg(env); return resposta({ rascunho: treino(c, 'rascunho'), publicado: treino(c), publicado_em: c.treino_publicado_em || null }); },
   'POST /api/treino': async (env, req) => {
-    const b = await lerJson(req, 128 * 1024), t = {};
-    for (const [k, v] of Object.entries(TREINO_PADRAO)) t[k] = typeof v === 'boolean' ? !!b[k] : texto(b[k] ?? v, 8000);
+    const b = await lerJson(req, 128 * 1024), c = await cfg(env), t = treino(c, 'rascunho');   // só muda o que veio
+    for (const [k, v] of Object.entries(TREINO_PADRAO)) {
+      if (k === 'fluxo' || b[k] === undefined) continue;
+      t[k] = typeof v === 'boolean' ? !!b[k] : texto(b[k], 8000);
+    }
+    if (b.fluxo !== undefined) {
+      if (!Array.isArray(b.fluxo) || b.fluxo.length > 40) throw new Erro('Fluxo inválido.');
+      t.fluxo = b.fluxo.map(f => ({
+        nome: texto(f.nome, 60) || 'Regra', ativo: !!f.ativo, palavras: texto(f.palavras, 1000), respostas: texto(f.respostas, 3000),
+        midia: ['video', 'voz', 'apresentacao'].includes(f.midia) ? f.midia : '', etapa: ETAPAS.includes(f.etapa) ? f.etapa : '',
+        depois: f.depois === 'humano' ? 'humano' : 'continuar', quente: !!f.quente,
+      }));
+    }
     await setCfg(env, 'treino_rascunho', JSON.stringify(t)).run();
     return resposta({ ok: true });
   },
@@ -383,7 +421,7 @@ const API = {
     const u = await env.DB.prepare('SELECT * FROM uso_ia WHERE mes=?').bind(mes).first();
     const ia = await env.DB.prepare("SELECT COUNT(*) n FROM mensagens WHERE regra='ia' AND criado_em>=?").bind(mes + '-01').first();
     return resposta({
-      modo: c.modo, ia_ligada: c.ia_ligada === '1', modelo_ia: c.modelo_ia, limite_ia_mes: +c.limite_ia_mes, max_novos_dia: +c.max_novos_dia, numero_aviso: c.numero_aviso, espera_min: +c.espera_min, espera_max: +c.espera_max,
+      atendimento: c.atendimento, modo: c.modo, ia_ligada: c.ia_ligada === '1', modelo_ia: c.modelo_ia, limite_ia_mes: +c.limite_ia_mes, max_novos_dia: +c.max_novos_dia, numero_aviso: c.numero_aviso, espera_min: +c.espera_min, espera_max: +c.espera_max,
       uso: { mes, chamadas: u?.chamadas || 0, tokens_entrada: u?.tokens_in || 0, tokens_saida: u?.tokens_out || 0, falhas: u?.falhas || 0, respostas_ia: ia.n },
       segredos: { orkesio: ork.configurada(env), webhook: !!env.ORKESIO_WEBHOOK_SECRET, ia: !!env.AI },
     });
@@ -391,6 +429,7 @@ const API = {
   'POST /api/config': async (env, req) => {
     const b = await lerJson(req), stmts = [];
     if (b.modo !== undefined) { if (b.modo === 'real' && !ork.configurada(env)) throw new Erro('Configure as credenciais da Orkesio antes de ligar o modo real.'); stmts.push(setCfg(env, 'modo', b.modo === 'real' ? 'real' : 'teste')); }
+    if (b.atendimento !== undefined) { if (!['todos', 'leads', 'desligado'].includes(b.atendimento)) throw new Erro('Opção inválida.'); stmts.push(setCfg(env, 'atendimento', b.atendimento)); }
     if (b.ia_ligada !== undefined) stmts.push(setCfg(env, 'ia_ligada', b.ia_ligada ? '1' : '0'));
     if (b.modelo_ia) { if (!/^@cf\/[\w.\/-]+$/.test(b.modelo_ia)) throw new Erro('Nome de modelo inválido.'); stmts.push(setCfg(env, 'modelo_ia', b.modelo_ia)); }
     if (b.limite_ia_mes !== undefined) stmts.push(setCfg(env, 'limite_ia_mes', Math.max(0, Math.min(100000, parseInt(b.limite_ia_mes, 10) || 0))));

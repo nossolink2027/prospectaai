@@ -22,23 +22,42 @@
   <header class="topo">
     <b>Prospecta</b>
     <span id="selo" class="selo"></span>
+    <select id="atend" class="atend" aria-label="Atendimento do robô"><option value="todos">🤖 Responder todos</option><option value="leads">🎯 Só meus leads</option><option value="desligado">⏸️ Robô desligado</option></select>
     <button id="btAvisos" class="sino" aria-label="Avisos">🔔<i id="nAvisos"></i></button>
   </header>
   <nav class="abas" id="abas">
-    <button data-aba="conversas" class="on">Conversas</button>
+    <button data-aba="painel" class="on">Painel</button>
+    <button data-aba="conversas">Conversas</button>
+    <button data-aba="fluxo">Fluxo</button>
     <button data-aba="treinar">Treinar atendente</button>
     <button data-aba="midias">Mídias</button>
     <button data-aba="conexao">Conexão</button>
     <button data-aba="ajustes">Uso e ajustes</button>
   </nav>
 
-  <section id="conversas" class="aba">
+  <section id="painel-aba" class="aba">
+    <div id="dash"></div>
+  </section>
+
+  <section id="conversas" class="aba" hidden>
     <div class="barra">
       <input id="busca" placeholder="Buscar nome ou telefone">
       <button class="bt sec" id="btNovo">+ Contato autorizado</button>
       <button class="bt sec" id="btSimMsg" hidden>Simular mensagem</button>
     </div>
     <div class="kanban" id="kanban"></div>
+  </section>
+
+  <section id="fluxo" class="aba" hidden>
+    <p class="dica">Ordem que o robô segue em cada mensagem: <b>1)</b> pedido para sair → <b>2)</b> pedido de atendimento humano → <b>3)</b> suas regras abaixo (a primeira que bater) → <b>4)</b> vídeo → <b>5)</b> preço → <b>6)</b> primeira mensagem → <b>7)</b> se nada bater, a IA responde com o treinamento. Teste no simulador (Treinar atendente) e toque em <b>Publicar</b>.</p>
+    <div class="barra"><button class="bt" id="btRegra">+ Nova regra</button><button class="bt sec" id="btPubFluxo">Publicar</button></div>
+    <div id="regras"></div>
+    <div class="cartao"><h2>Regras fixas</h2><p class="sub">Os textos destas ficam em Treinar atendente.</p>
+      <table><tr><td><b>Sair</b></td><td>"sair", "parar", "não quero mais"… → confirma e nunca mais manda nada</td></tr>
+      <tr><td><b>Humano</b></td><td>"falar com uma pessoa", "atendente" + os assuntos que você listou → pausa o robô e te avisa</td></tr>
+      <tr><td><b>Vídeo</b></td><td>"vídeo", "como funciona", "me mostra"… → texto de introdução + seu vídeo → etapa Demonstração</td></tr>
+      <tr><td><b>Preço</b></td><td>"preço", "valor", "quanto custa", "planos"… → sua tabela de planos</td></tr>
+      <tr><td><b>Primeira mensagem</b></td><td>oi, bom dia, "vi o anúncio"… → uma das versões da saudação (+ áudio, se marcado)</td></tr></table></div>
   </section>
 
   <section id="treinar" class="aba" hidden>

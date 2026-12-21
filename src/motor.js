@@ -22,6 +22,10 @@ export const TREINO_PADRAO = {
   humano: 'reclamação, cancelamento, reembolso, contrato, nota fiscal, integração',
   regras: '',
   audio_na_saudacao: false,
+  fluxo: [
+    { nome: 'Lead quente', ativo: true, palavras: 'quero assinar, como pago, como faço pra assinar, como faco para assinar, manda o pix, me manda o pix, link de pagamento, vou fechar, quero contratar, pode mandar o link, quero fechar, bora fechar',
+      respostas: 'Que ótimo! Vou chamar o Samuel pra te passar tudo certinho 😊\nPerfeito! O Samuel já te manda o link por aqui.\nBoa! Vou pedir pro Samuel finalizar com você agora.', midia: '', etapa: 'negociacao', depois: 'humano', quente: true },
+  ],
 };
 
 // Nome: só usa o primeiro nome se parecer nome de pessoa. Nome de negócio vira "empresa".
@@ -72,6 +76,18 @@ export function decide(msg, contato, historico, treino) {
   const gatilhos = String(treino.humano || '').split(/[,\n]/).map(sem).filter(g => g.length > 2);
   if (HUMANO.test(t) || gatilhos.some(g => t.includes(g)))
     return r('humano', [{ tipo: 'texto', texto: escolhe('Claro! Já chamei o Samuel, ele te responde por aqui em breve 😊\nCombinado, vou chamar o Samuel pra falar com você 🙂\nPode deixar! O Samuel já vai te responder por aqui.') }], { pausar: true, humano: true });
+
+  for (const f of (Array.isArray(treino.fluxo) ? treino.fluxo : [])) {
+    if (!f.ativo) continue;
+    const pal = String(f.palavras || '').split(/[,\n]/).map(sem).filter(x => x.length > 2);
+    if (!pal.some(x => t.includes(x))) continue;
+    const acoes = [];
+    const txt = escolhe(f.respostas);
+    if (txt) acoes.push({ tipo: 'texto', texto: comNome(txt, contato) });
+    if (f.midia) acoes.push({ tipo: f.midia });
+    const humano = f.depois === 'humano';
+    return r('fluxo:' + String(f.nome || 'regra').slice(0, 40), acoes, { pausar: humano, humano, etapa: f.etapa || '', quente: !!f.quente });
+  }
 
   if (VIDEO.test(t))
     return r('video', [{ tipo: 'texto', texto: escolhe(treino.intro_video || TREINO_PADRAO.intro_video) }, { tipo: 'video' }]);
