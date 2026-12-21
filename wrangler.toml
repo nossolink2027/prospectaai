@@ -10,7 +10,7 @@ run_worker_first = true
 [[d1_databases]]
 binding = "DB"
 database_name = "prospecta"
-database_id = "COLOQUE_AQUI_O_ID_DO_BANCO"
+database_id = "f349269e-fd01-4f86-a1d2-0bc85b0c807b"
 migrations_dir = "migrations"
 
 # IA da própria Cloudflare (plano grátis com cota diária)

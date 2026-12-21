@@ -31,7 +31,7 @@ Robô de atendimento e CRM pelo WhatsApp. Ele roda na Cloudflare (servidor, banc
 - **Modo teste:** enquanto as credenciais da Orkesio não estiverem configuradas, nada sai para o WhatsApp. O botão **Simular mensagem** testa o fluxo completo.
 
 ## Como colocar no ar (pelo site da Cloudflare, sem instalar nada)
-1. **Banco:** Cloudflare → Storage & Databases (Armazenamento e bancos) → D1 → **Create** (Criar), com o nome `prospecta`. Abra o banco → **Console**, cole todo o conteúdo de `migrations/0001_inicio.sql` e execute. Copie o **Database ID** (identificador do banco) para o arquivo `wrangler.toml`, no lugar de `COLOQUE_AQUI_O_ID_DO_BANCO`.
+1. **Banco:** Cloudflare → Storage & Databases (Armazenamento e bancos) → D1 → **Create** (Criar), com o nome `prospecta`. O ID já está no `wrangler.toml`. As tabelas são criadas sozinhas na primeira vez que o sistema abre.
 2. **Código:** suba esta pasta num repositório do GitHub. Na Cloudflare: Workers & Pages → **Create** (Criar) → **Import a repository** (importar repositório) → escolha o repositório. Toda atualização no GitHub publica sozinha.
 3. **Segredos:** no Worker, vá em Settings (Configurações) → **Variables and Secrets** (variáveis e segredos) → **Add** (Adicionar), escolha o tipo **Secret** (segredo) e cadastre:
    - `ADMIN_SENHA`: sua senha do painel (mínimo de 12 caracteres);

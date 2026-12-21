@@ -2,6 +2,15 @@
 import { SEGURANCA, Erro, resposta, erro, lerJson, agora, mesAtual, hoje, aleatorio, sha256, igual, texto, soDigitos, telefoneOk, assinaturaOk } from './util.js';
 import { decide, pedidoIA, confereIA, separaNome, TREINO_PADRAO, FRASE_HUMANO } from './motor.js';
 import * as ork from './orkesio.js';
+import { ESQUEMA } from './esquema.js';
+
+let esquemaOk = false;
+async function garanteEsquema(env) {
+  if (esquemaOk) return;
+  const t = await env.DB.prepare("SELECT COUNT(*) n FROM sqlite_master WHERE type='table' AND name='avisos'").first();
+  if (!t.n) await env.DB.batch(ESQUEMA.map(q => env.DB.prepare(q)));
+  esquemaOk = true;
+}
 
 const ETAPAS = ['novo', 'conversa', 'demo', 'negociacao', 'fechou', 'perdido'];
 const CFG_PADRAO = { modo: 'teste', ia_ligada: '1', modelo_ia: '@cf/meta/llama-3.3-70b-instruct-fp8-fast', limite_ia_mes: '1500', max_novos_dia: '15', numero_aviso: '' };
@@ -418,6 +427,7 @@ export default {
   async fetch(req, env, ctx) {
     const url = new URL(req.url), rota = `${req.method} ${url.pathname}`;
     try {
+      await garanteEsquema(env);
       if (rota === 'POST /webhook/orkesio') return await webhook(env, req, ctx);
       const mi = url.pathname.match(/^\/m\/([a-f0-9]{32})$/);
       if (mi && req.method === 'GET') return await serveMidia(env, mi[1]);
@@ -441,6 +451,7 @@ export default {
     }
   },
   async scheduled(ev, env) {
+    await garanteEsquema(env);
     await processaEnvios(env);
     const min = new Date(ev.scheduledTime).getUTCMinutes(), hora = new Date(ev.scheduledTime).getUTCHours();
     await env.DB.prepare("UPDATE envios SET status='falha', erro='ficou travado; confira no WhatsApp antes de reenviar' WHERE status='enviando' AND criado_em<?").bind(new Date(Date.now() - 15 * 6e4).toISOString()).run();
