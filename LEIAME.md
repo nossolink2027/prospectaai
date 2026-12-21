@@ -30,6 +30,12 @@ Robô de atendimento e CRM pelo WhatsApp. Ele roda na Cloudflare (servidor, banc
   - resposta do robô com mais de 30 minutos não é enviada.
 - **Modo teste:** enquanto as credenciais da Orkesio não estiverem configuradas, nada sai para o WhatsApp. O botão **Simular mensagem** testa o fluxo completo.
 
+## Campanhas (importar e prospectar quem autorizou)
+1. **Fluxo** → crie ou edite um **roteiro** (passo a passo até a venda) e toque em **Publicar**.
+2. **Campanhas** → **+ Nova campanha**: escolha o roteiro, o limite por dia (até 50), o intervalo entre contatos e o horário.
+3. **Importar**: planilha CSV ou linhas coladas do Excel com `telefone`, `nome`, `empresa`, `autorizou_como` (obrigatória) e `autorizou_em`. Linha sem autorização fica de fora.
+4. **▶️ Play**: a cada intervalo sorteado, 1 contato recebe a primeira mensagem do roteiro. Quem responde segue o roteiro; a IA responde o que fugir dele e volta para o próximo passo. A campanha pausa sozinha se o WhatsApp travar conversas novas.
+
 ## Como colocar no ar (pelo site da Cloudflare, sem instalar nada)
 1. **Banco:** Cloudflare → Storage & Databases (Armazenamento e bancos) → D1 → **Create** (Criar), com o nome `prospecta`. O ID já está no `wrangler.toml`. As tabelas são criadas sozinhas na primeira vez que o sistema abre.
 2. **Código:** suba esta pasta num repositório do GitHub. Na Cloudflare: Workers & Pages → **Create** (Criar) → **Import a repository** (importar repositório) → escolha o repositório. Toda atualização no GitHub publica sozinha.
@@ -63,5 +69,5 @@ Robô de atendimento e CRM pelo WhatsApp. Ele roda na Cloudflare (servidor, banc
 - **Cloudflare (plano grátis):** cobre o servidor, o banco D1, a tarefa automática que roda a cada minuto e a IA (cota diária grátis de "neurons", a unidade de consumo deles). Quando a cota do dia acaba, o robô continua com as respostas prontas e passa as perguntas abertas para você. Nada é cobrado sem você ativar um plano pago.
 
 ## Testes
-- `node teste/motor.test.mjs`: 22 testes das regras e da assinatura do webhook.
-- `python3 teste/integracao.py`: 46 verificações ponta a ponta. Roda contra o `wrangler dev`, o servidor de teste no próprio computador.
+- `node teste/motor.test.mjs`: 25 testes das regras e da assinatura do webhook.
+- `python3 teste/integracao.py`: 56 verificações ponta a ponta. Roda contra o `wrangler dev`, o servidor de teste no próprio computador.

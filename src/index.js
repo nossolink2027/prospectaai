@@ -1,6 +1,6 @@
 // Prospecta — robô de atendimento e CRM pelo WhatsApp (Cloudflare Worker + D1 + Workers AI + Orkesio)
 import { SEGURANCA, Erro, resposta, erro, lerJson, agora, mesAtual, hoje, aleatorio, sha256, igual, texto, soDigitos, telefoneOk, assinaturaOk } from './util.js';
-import { decide, pedidoIA, confereIA, separaNome, escolhe, sem as semAcento, TREINO_PADRAO, FRASES_HUMANO } from './motor.js';
+import { decide, pedidoIA, confereIA, separaNome, escolhe, comNome, sem as semAcento, TREINO_PADRAO, FRASES_HUMANO } from './motor.js';
 import * as ork from './orkesio.js';
 import { ESQUEMA } from './esquema.js';
 
@@ -9,13 +9,18 @@ async function garanteEsquema(env) {
   if (esquemaOk) return;
   const t = await env.DB.prepare("SELECT COUNT(*) n FROM sqlite_master WHERE type='table' AND name='avisos'").first();
   if (!t.n) await env.DB.batch(ESQUEMA.map(q => env.DB.prepare(q)));
-  const cols = (await env.DB.prepare('PRAGMA table_info(envios)').all()).results;
-  if (!cols.some(c => c.name === 'enviar_em')) { try { await env.DB.prepare('ALTER TABLE envios ADD COLUMN enviar_em TEXT').run(); } catch (e) { if (!/duplicate/i.test(e.message)) throw e; } }
+  const add = async (tabela, coluna, def) => {
+    const cols = (await env.DB.prepare(`PRAGMA table_info(${tabela})`).all()).results;
+    if (!cols.some(c => c.name === coluna)) { try { await env.DB.prepare(`ALTER TABLE ${tabela} ADD COLUMN ${coluna} ${def}`).run(); } catch (e) { if (!/duplicate/i.test(e.message)) throw e; } }
+  };
+  await add('envios', 'enviar_em', 'TEXT');
+  await env.DB.prepare("CREATE TABLE IF NOT EXISTS campanhas (id TEXT PRIMARY KEY, nome TEXT NOT NULL, fluxo_id TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'pausada', por_dia INTEGER NOT NULL DEFAULT 15, intervalo_min INTEGER NOT NULL DEFAULT 4, intervalo_max INTEGER NOT NULL DEFAULT 12, hora_ini INTEGER NOT NULL DEFAULT 9, hora_fim INTEGER NOT NULL DEFAULT 19, usa_ia INTEGER NOT NULL DEFAULT 1, proximo_envio TEXT, criada_em TEXT NOT NULL)").run();
+  for (const [c, d] of [['campanha_id', 'TEXT'], ['fluxo_id', 'TEXT'], ['passo', 'INTEGER NOT NULL DEFAULT 0'], ['prospeccao', "TEXT NOT NULL DEFAULT ''"], ['usa_ia', 'INTEGER NOT NULL DEFAULT 1'], ['prospectado_em', 'TEXT']]) await add('contatos', c, d);
   esquemaOk = true;
 }
 
 const ETAPAS = ['novo', 'conversa', 'demo', 'negociacao', 'fechou', 'perdido'];
-const CFG_PADRAO = { modo: 'teste', ia_ligada: '1', modelo_ia: '@cf/meta/llama-3.3-70b-instruct-fp8-fast', limite_ia_mes: '1500', max_novos_dia: '15', numero_aviso: '', espera_min: '60', espera_max: '300', atendimento: 'todos' };
+const CFG_PADRAO = { modo: 'teste', ia_ligada: '1', modelo_ia: '@cf/meta/llama-3.3-70b-instruct-fp8-fast', limite_ia_mes: '1500', max_novos_dia: '15', numero_aviso: '', espera_min: '60', espera_max: '300', atendimento: 'todos', fluxo_padrao: '' };
 
 /* ---------------- configuração ---------------- */
 async function cfg(env) {
@@ -56,16 +61,16 @@ async function contatoPorTelefone(env, tel, dados = {}) {
   let c = await env.DB.prepare('SELECT * FROM contatos WHERE telefone=?').bind(tel).first();
   if (c) return c;
   const n = agora(), id = aleatorio(12);
-  await env.DB.prepare(`INSERT INTO contatos (id,telefone,chat_id,nome,empresa,origem,campanha,autorizou_em,autorizou_como,chamou_primeiro,teste,criado_em,atualizado_em)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(telefone) DO NOTHING`)
+  await env.DB.prepare(`INSERT INTO contatos (id,telefone,chat_id,nome,empresa,origem,campanha,autorizou_em,autorizou_como,chamou_primeiro,teste,criado_em,atualizado_em,fluxo_id,campanha_id,prospeccao,usa_ia)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(telefone) DO NOTHING`)
     .bind(id, tel, dados.chat_id || null, dados.nome || '', dados.empresa || '', dados.origem || '', dados.campanha || '', dados.autorizou_em || null,
-      dados.autorizou_como || '', dados.chamou_primeiro ? 1 : 0, dados.teste ? 1 : 0, n, n).run();
+      dados.autorizou_como || '', dados.chamou_primeiro ? 1 : 0, dados.teste ? 1 : 0, n, n, dados.fluxo_id || null, dados.campanha_id || null, dados.prospeccao || '', dados.usa_ia === 0 ? 0 : 1).run();
   return env.DB.prepare('SELECT * FROM contatos WHERE telefone=?').bind(tel).first();
 }
 const historico = async (env, id, n = 12) => (await env.DB.prepare('SELECT direcao,autor,texto,tipo FROM mensagens WHERE contato_id=? ORDER BY id DESC LIMIT ?').bind(id, n).all()).results.reverse();
 
 /* ---------------- IA (Workers AI) com limite mensal ---------------- */
-async function chamaIA(env, c, t, contato, hist, msg) {
+async function chamaIA(env, c, t, contato, hist, msg, roteiro = null) {
   if (c.ia_ligada !== '1') return { ok: false, motivo: 'IA desligada' };
   const mes = mesAtual();
   const u = await env.DB.prepare('SELECT chamadas FROM uso_ia WHERE mes=?').bind(mes).first();
@@ -77,8 +82,8 @@ async function chamaIA(env, c, t, contato, hist, msg) {
   const conta = (campos) => env.DB.prepare(`INSERT INTO uso_ia (mes,chamadas,tokens_in,tokens_out,falhas) VALUES (?,1,?,?,?) ON CONFLICT(mes) DO UPDATE SET chamadas=chamadas+1, tokens_in=tokens_in+excluded.tokens_in, tokens_out=tokens_out+excluded.tokens_out, falhas=falhas+excluded.falhas`).bind(mes, campos.i || 0, campos.o || 0, campos.f || 0).run();
   try {
     const pedido = {
-      messages: pedidoIA(t, contato, hist, msg), max_tokens: 300, temperature: 0.7,
-      response_format: { type: 'json_schema', json_schema: { type: 'object', properties: { resposta: { type: 'string' }, chamar_humano: { type: 'boolean' } }, required: ['resposta', 'chamar_humano'] } },
+      messages: pedidoIA(t, contato, hist, msg, roteiro), max_tokens: 300, temperature: 0.7,
+      response_format: { type: 'json_schema', json_schema: { type: 'object', properties: { resposta: { type: 'string' }, avancar: { type: 'boolean' }, chamar_humano: { type: 'boolean' } }, required: ['resposta', 'chamar_humano'] } },
     };
     const r = await Promise.race([env.AI.run(c.modelo_ia, pedido), new Promise((_, n) => setTimeout(() => n(new Error('tempo esgotado')), 15000))]);
     await conta({ i: r?.usage?.prompt_tokens, o: r?.usage?.completion_tokens });
@@ -93,10 +98,25 @@ async function chamaIA(env, c, t, contato, hist, msg) {
 /* Decide a resposta (usado pelo robô e pelo simulador). Não grava nada. */
 async function pensa(env, c, t, contato, hist, msg) {
   const d = decide(msg, contato, hist, t);
+  const humano = motivo => ({ ...d, regra: 'humano', motivo, usarIA: false, pausar: true, humano: true, acoes: [{ tipo: 'texto', texto: escolhe(FRASES_HUMANO) }] });
+  const usaIA = contato.usa_ia !== 0;
+  // roteiro de venda: a IA responde o que fugir dele e volta para o próximo passo
+  const passos = ((t.fluxos || []).find(f => f.id && f.id === contato.fluxo_id)?.passos) || [];
+  const passo = +contato.passo || 0;
+  if (passos.length && passo < passos.length && ['saudacao', 'saudacao2', 'ia'].includes(d.regra)) {
+    const doPasso = i => { const p = passos[i], a = [], tx = comNome(escolhe(p.mensagem), contato, t); if (tx) a.push({ tipo: 'texto', texto: tx }); if (p.midia) a.push({ tipo: p.midia }); return a; };
+    const avanca = (antes = []) => ({ ...d, usarIA: false, regra: 'roteiro:' + passos[passo].nome, acoes: [...antes, ...doPasso(passo)], novoPasso: passo + 1, etapa: passos[passo].midia === 'video' ? 'demo' : d.etapa });
+    if (passo === 0) return avanca();
+    const ia = usaIA ? await chamaIA(env, c, t, contato, hist, msg, { passos, passo }) : { ok: false, motivo: 'IA desligada nesta campanha' };
+    if (ia.ok) return ia.avancar ? avanca(ia.resposta ? [{ tipo: 'texto', texto: ia.resposta }] : []) : { ...d, usarIA: false, regra: 'ia', acoes: [{ tipo: 'texto', texto: ia.resposta }] };
+    if (!msg.includes('?') && msg.length < 120) return avanca();       // sem IA: resposta simples segue o roteiro
+    return humano(ia.motivo);
+  }
   if (d.usarIA) {
+    if (!usaIA) return humano('IA desligada nesta campanha');
     const ia = await chamaIA(env, c, t, contato, hist, msg);
-    if (ia.ok) return { ...d, regra: 'ia', acoes: [{ tipo: 'texto', texto: ia.resposta }] };
-    return { ...d, regra: 'humano', motivo: ia.motivo, pausar: true, humano: true, acoes: [{ tipo: 'texto', texto: escolhe(FRASES_HUMANO) }] };
+    if (ia.ok && ia.resposta) return { ...d, regra: 'ia', acoes: [{ tipo: 'texto', texto: ia.resposta }] };
+    return humano(ia.motivo);
   }
   return d;
 }
@@ -105,7 +125,7 @@ async function pensa(env, c, t, contato, hist, msg) {
 async function recebe(env, ctx, m) {
   const c = await cfg(env);
   const { nome, empresa } = separaNome(m.nome);
-  let contato = await contatoPorTelefone(env, m.telefone, { chat_id: m.chat_id, nome, empresa, origem: m.origem || 'whatsapp', campanha: m.campanha, chamou_primeiro: 1, teste: m.teste });
+  let contato = await contatoPorTelefone(env, m.telefone, { chat_id: m.chat_id, nome, empresa, origem: m.origem || 'whatsapp', campanha: m.campanha, chamou_primeiro: 1, teste: m.teste, fluxo_id: c.fluxo_padrao || null });
   const ins = await env.DB.prepare('INSERT INTO mensagens (contato_id,direcao,autor,tipo,texto,ext_id,criado_em) VALUES (?,?,?,?,?,?,?) ON CONFLICT(ext_id) DO NOTHING RETURNING id')
     .bind(contato.id, 'in', 'cliente', m.tipo || 'texto', m.texto, m.ext_id || null, agora()).first();
   if (!ins) return { duplicado: true };
@@ -132,6 +152,8 @@ async function recebe(env, ctx, m) {
   if (d.optout) upd.push("optout=1", "bot_ativo=0", "etapa='perdido'");
   else if (d.pausar) upd.push('bot_ativo=0', 'humano_pedido=1');
   if (!d.optout && contato.etapa === 'novo') upd.push("etapa='conversa'");
+  if (Number.isInteger(d.novoPasso)) upd.push(`passo=${d.novoPasso}`);
+  if (contato.prospeccao === 'enviado') upd.push("prospeccao='respondeu'");
   if (d.regra === 'video' && ['novo', 'conversa'].includes(contato.etapa)) upd.push("etapa='demo'");
   if (d.etapa && ETAPAS.includes(d.etapa) && !['fechou', 'perdido'].includes(contato.etapa)) upd.push(`etapa='${d.etapa}'`);
   if (upd.length) await env.DB.prepare(`UPDATE contatos SET ${upd.join(',')} WHERE id=?`).bind(contato.id).run();
@@ -167,7 +189,7 @@ async function processaEnvios(env, contatoId = null) {
     const k = await env.DB.prepare('SELECT * FROM contatos WHERE id=?').bind(e.contato_id).first();
     const it = JSON.parse(e.conteudo);
     if (!k) { await fim('cancelado', { erro: 'contato apagado' }); continue; }
-    if (e.autor === 'robo' && !it.final && (k.optout || !k.bot_ativo)) { await fim('cancelado', { erro: 'robô pausado ou contato saiu' }); continue; }
+    if ((e.autor === 'robo' && !it.final && (k.optout || !k.bot_ativo)) || (e.autor === 'campanha' && k.optout)) { await fim('cancelado', { erro: 'robô pausado ou contato saiu' }); continue; }
     if (e.autor === 'robo' && Date.now() - Date.parse(e.enviar_em || e.criado_em) > 30 * 6e4) { await fim('cancelado', { erro: 'resposta perdeu o sentido (mais de 30 min)' }); continue; }
     if (e.tipo !== 'texto') {
       const md = await env.DB.prepare('SELECT id,tipo,nome FROM midias WHERE papel=? ORDER BY criada_em DESC LIMIT 1').bind(e.tipo).first();
@@ -193,6 +215,36 @@ async function processaEnvios(env, contatoId = null) {
         if (/new_chat_limit|account_restricted/.test(x.codigo || '')) await aviso(env, 'limite', `O WhatsApp limitou conversas novas (${x.codigo}). O robô segura envios para contatos novos até liberar.`, k.id);
       }
     }
+  }
+}
+
+/* ---------------- campanhas: primeira mensagem, um contato por vez, com intervalo e limite por dia ---------------- */
+async function rodaCampanhas(env, forcar = false) {
+  const c = await cfg(env), real = modoReal(env, c), t = treino(c), horaBR = new Date(Date.now() - 3 * 3600e3).getUTCHours(), inicioDia = hoje() + 'T03:00:00';
+  const { results } = await env.DB.prepare("SELECT * FROM campanhas WHERE status='rodando'").all();
+  for (const p of results) {
+    if (!forcar && (horaBR < p.hora_ini || horaBR >= p.hora_fim || (p.proximo_envio && p.proximo_envio > agora()))) continue;
+    const hojeCamp = await env.DB.prepare('SELECT COUNT(*) n FROM contatos WHERE campanha_id=? AND prospectado_em>=?').bind(p.id, inicioDia).first();
+    const hojeTotal = await env.DB.prepare('SELECT COUNT(*) n FROM contatos WHERE prospectado_em>=?').bind(inicioDia).first();
+    if (hojeCamp.n >= p.por_dia || hojeTotal.n >= +c.max_novos_dia) continue;
+    const passos = (t.fluxos || []).find(f => f.id === p.fluxo_id)?.passos || [];
+    if (!passos.length) { await env.DB.prepare("UPDATE campanhas SET status='pausada' WHERE id=?").bind(p.id).run(); await aviso(env, 'campanha', `Campanha "${p.nome}" pausada: o roteiro dela não está publicado.`); continue; }
+    const k = await env.DB.prepare("SELECT * FROM contatos WHERE campanha_id=? AND prospeccao='fila' AND optout=0 ORDER BY criado_em LIMIT 1").bind(p.id).first();
+    if (!k) { await env.DB.prepare("UPDATE campanhas SET status='concluida' WHERE id=?").bind(p.id).run(); await aviso(env, 'campanha', `Campanha "${p.nome}" concluída: todos os contatos receberam a primeira mensagem.`); continue; }
+    if (real && !k.teste) {
+      const l = await ork.limites(env).catch(() => null);
+      if (l && l.can_start_chats === false) { await env.DB.prepare("UPDATE campanhas SET status='pausada' WHERE id=?").bind(p.id).run(); await aviso(env, 'limite', `Campanha "${p.nome}" pausada: o WhatsApp travou conversas novas (${l.restriction?.code || 'restrição'}). Espere antes de dar play de novo.`); continue; }
+    }
+    const pr = passos[0], acoes = [], tx = comNome(escolhe(pr.mensagem), k, t);
+    if (tx) acoes.push({ tipo: 'texto', texto: tx });
+    if (pr.midia) acoes.push({ tipo: pr.midia });
+    const prox = new Date(Date.now() + (p.intervalo_min + Math.random() * (p.intervalo_max - p.intervalo_min)) * 6e4).toISOString();
+    await env.DB.batch([
+      ...acoes.map((a, i) => env.DB.prepare('INSERT INTO envios (contato_id,tipo,conteudo,autor,chave,criado_em) VALUES (?,?,?,?,?,?) ON CONFLICT(chave) DO NOTHING')
+        .bind(k.id, a.tipo, JSON.stringify({ ...a, regra: 'roteiro:' + pr.nome }), 'campanha', `camp:${p.id}:${k.id}:${i}`, agora())),
+      env.DB.prepare("UPDATE contatos SET prospeccao='enviado', prospectado_em=?, passo=1, fluxo_id=?, usa_ia=?, bot_ativo=1, atualizado_em=? WHERE id=?").bind(agora(), p.fluxo_id, p.usa_ia, agora(), k.id),
+      env.DB.prepare('UPDATE campanhas SET proximo_envio=? WHERE id=?').bind(prox, p.id),
+    ]);
   }
 }
 
@@ -306,6 +358,62 @@ const API = {
       quentes: (await env.DB.prepare("SELECT a.texto, a.criado_em, a.contato_id FROM avisos a WHERE a.tipo='quente' ORDER BY a.id DESC LIMIT 5").all()).results,
     });
   },
+  'GET /api/campanhas': async (env) => {
+    const { results } = await env.DB.prepare(`SELECT p.*, (SELECT COUNT(*) FROM contatos WHERE campanha_id=p.id) total,
+      (SELECT COUNT(*) FROM contatos WHERE campanha_id=p.id AND prospeccao='fila' AND optout=0) fila,
+      (SELECT COUNT(*) FROM contatos WHERE campanha_id=p.id AND prospeccao IN ('enviado','respondeu')) enviados,
+      (SELECT COUNT(*) FROM contatos WHERE campanha_id=p.id AND prospeccao='respondeu') responderam,
+      (SELECT COUNT(*) FROM contatos WHERE campanha_id=p.id AND etapa='fechou') fecharam,
+      (SELECT COUNT(*) FROM contatos WHERE campanha_id=p.id AND optout=1) sairam,
+      (SELECT COUNT(*) FROM contatos WHERE campanha_id=p.id AND prospectado_em>=?) hoje
+      FROM campanhas p ORDER BY criada_em DESC`).bind(hoje() + 'T03:00:00').all();
+    return resposta({ campanhas: results });
+  },
+  'POST /api/campanha': async (env, req) => {
+    const b = await lerJson(req), n = (v, a, z, d) => Math.max(a, Math.min(z, parseInt(v, 10) || d));
+    const v = [texto(b.nome, 60) || 'Campanha', /^[a-z0-9]{1,20}$/i.test(b.fluxo_id || '') ? b.fluxo_id : '', n(b.por_dia, 1, 50, 15), n(b.intervalo_min, 2, 120, 4), n(b.intervalo_max, 2, 240, 12), n(b.hora_ini, 0, 23, 9), n(b.hora_fim, 1, 24, 19), b.usa_ia === false ? 0 : 1];
+    if (v[4] < v[3]) v[4] = v[3];
+    if (b.id) await env.DB.prepare('UPDATE campanhas SET nome=?, fluxo_id=?, por_dia=?, intervalo_min=?, intervalo_max=?, hora_ini=?, hora_fim=?, usa_ia=? WHERE id=?').bind(...v, b.id).run();
+    else await env.DB.prepare('INSERT INTO campanhas (id,nome,fluxo_id,por_dia,intervalo_min,intervalo_max,hora_ini,hora_fim,usa_ia,criada_em) VALUES (?,?,?,?,?,?,?,?,?,?)').bind(aleatorio(8), ...v, agora()).run();
+    if (b.id) await env.DB.prepare('UPDATE contatos SET fluxo_id=?, usa_ia=? WHERE campanha_id=? AND prospeccao=?').bind(v[1], v[7], b.id, 'fila').run();
+    return resposta({ ok: true });
+  },
+  'POST /api/campanha/status': async (env, req) => {
+    const b = await lerJson(req), p = await env.DB.prepare('SELECT * FROM campanhas WHERE id=?').bind(b.id).first();
+    if (!p) throw new Erro('Campanha não encontrada.', 404);
+    if (b.status === 'rodando') {
+      const t = treino(await cfg(env));
+      if (!(t.fluxos || []).find(f => f.id === p.fluxo_id)?.passos?.length) throw new Erro('Escolha um roteiro que já esteja PUBLICADO e tenha pelo menos 1 passo.');
+      const f = await env.DB.prepare("SELECT COUNT(*) n FROM contatos WHERE campanha_id=? AND prospeccao='fila' AND optout=0").bind(p.id).first();
+      if (!f.n) throw new Erro('Importe contatos nesta campanha antes de dar o play.');
+    }
+    await env.DB.prepare('UPDATE campanhas SET status=? WHERE id=?').bind(b.status === 'rodando' ? 'rodando' : 'pausada', p.id).run();
+    return resposta({ ok: true });
+  },
+  // importação de planilha: só entra quem tem registro de como e quando autorizou o contato
+  'POST /api/importar': async (env, req) => {
+    const b = await lerJson(req, 768 * 1024), p = await env.DB.prepare('SELECT * FROM campanhas WHERE id=?').bind(b.campanha_id).first();
+    if (!p) throw new Erro('Escolha a campanha.');
+    if (!Array.isArray(b.linhas) || !b.linhas.length || b.linhas.length > 3000) throw new Erro('Envie de 1 a 3.000 linhas por vez.');
+    const r = { importados: 0, sem_autorizacao: 0, telefone_invalido: 0, ja_no_crm: 0, repetidos: 0 }, vistos = new Set(), novos = [];
+    for (const l of b.linhas) {
+      let tel = soDigitos(l.telefone);
+      if (tel.length === 10 || tel.length === 11) tel = '55' + tel;
+      if (!telefoneOk(tel)) { r.telefone_invalido++; continue; }
+      if (vistos.has(tel)) { r.repetidos++; continue; }
+      vistos.add(tel);
+      const aut = texto(l.autorizou_como, 200);
+      if (aut.length < 5) { r.sem_autorizacao++; continue; }
+      novos.push({ tel, nome: separaNome(l.nome).nome || texto(l.nome, 40).split(' ')[0], empresa: texto(l.empresa, 60), aut, em: texto(l.autorizou_em, 30) || agora() });
+    }
+    for (let i = 0; i < novos.length; i += 50) {
+      const lote = novos.slice(i, i + 50), n = agora();
+      const res = await env.DB.batch(lote.map(x => env.DB.prepare(`INSERT INTO contatos (id,telefone,nome,empresa,origem,campanha,autorizou_em,autorizou_como,chamou_primeiro,teste,criado_em,atualizado_em,fluxo_id,campanha_id,prospeccao,usa_ia)
+        VALUES (?,?,?,?,'importado',?,?,?,0,?,?,?,?,?,'fila',?) ON CONFLICT(telefone) DO NOTHING`).bind(aleatorio(12), x.tel, x.nome, x.empresa, p.nome, x.em, x.aut, b.teste ? 1 : 0, n, n, p.fluxo_id, p.id, p.usa_ia)));
+      for (const x of res) { if (x.meta.changes) r.importados++; else r.ja_no_crm++; }
+    }
+    return resposta(r);
+  },
   'GET /api/contatos': async (env) => {
     const { results } = await env.DB.prepare('SELECT id,telefone,nome,empresa,origem,campanha,etapa,bot_ativo,humano_pedido,optout,nao_lidas,ultima_msg,teste,atualizado_em FROM contatos ORDER BY atualizado_em DESC LIMIT 500').all();
     const av = await env.DB.prepare('SELECT COUNT(*) n FROM avisos WHERE lido=0').first();
@@ -370,7 +478,7 @@ const API = {
   'POST /api/treino': async (env, req) => {
     const b = await lerJson(req, 128 * 1024), c = await cfg(env), t = treino(c, 'rascunho');   // só muda o que veio
     for (const [k, v] of Object.entries(TREINO_PADRAO)) {
-      if (k === 'fluxo' || b[k] === undefined) continue;
+      if (k === 'fluxo' || k === 'fluxos' || b[k] === undefined) continue;
       t[k] = typeof v === 'boolean' ? !!b[k] : texto(b[k], 8000);
     }
     if (b.fluxo !== undefined) {
@@ -379,6 +487,13 @@ const API = {
         nome: texto(f.nome, 60) || 'Regra', ativo: !!f.ativo, palavras: texto(f.palavras, 1000), respostas: texto(f.respostas, 3000),
         midia: ['video', 'voz', 'apresentacao'].includes(f.midia) ? f.midia : '', etapa: ETAPAS.includes(f.etapa) ? f.etapa : '',
         depois: f.depois === 'humano' ? 'humano' : 'continuar', quente: !!f.quente,
+      }));
+    }
+    if (b.fluxos !== undefined) {
+      if (!Array.isArray(b.fluxos) || b.fluxos.length > 10) throw new Erro('Roteiros inválidos.');
+      t.fluxos = b.fluxos.map(f => ({
+        id: /^[a-z0-9]{1,20}$/i.test(f.id || '') ? f.id : aleatorio(4), nome: texto(f.nome, 60) || 'Fluxo',
+        passos: (Array.isArray(f.passos) ? f.passos : []).slice(0, 10).map(p => ({ nome: texto(p.nome, 60) || 'Passo', objetivo: texto(p.objetivo, 300), mensagem: texto(p.mensagem, 3000), midia: ['video', 'voz', 'apresentacao'].includes(p.midia) ? p.midia : '' })),
       }));
     }
     await setCfg(env, 'treino_rascunho', JSON.stringify(t)).run();
@@ -393,9 +508,9 @@ const API = {
   'POST /api/simular': async (env, req) => {
     const b = await lerJson(req), c = await cfg(env);
     const hist = (Array.isArray(b.historico) ? b.historico : []).slice(-10).map(m => ({ direcao: m.direcao === 'out' ? 'out' : 'in', texto: texto(m.texto, 600) }));
-    const contato = { nome: texto(b.nome, 30), empresa: texto(b.empresa, 60) };
+    const contato = { nome: texto(b.nome, 30), empresa: texto(b.empresa, 60), fluxo_id: texto(b.fluxo_id, 20), passo: parseInt(b.passo, 10) || 0, usa_ia: 1 };
     const d = await pensa(env, c, treino(c, 'rascunho'), contato, hist, texto(b.mensagem, 600));
-    return resposta({ regra: d.regra, motivo: d.motivo || '', acoes: d.acoes, pausaria: d.pausar, optout: d.optout });
+    return resposta({ regra: d.regra, motivo: d.motivo || '', acoes: d.acoes, pausaria: d.pausar, optout: d.optout, novo_passo: Number.isInteger(d.novoPasso) ? d.novoPasso : contato.passo });
   },
   'GET /api/sugestoes': async (env) => resposta({ sugestoes: (await env.DB.prepare("SELECT * FROM sugestoes ORDER BY status='pendente' DESC, id DESC LIMIT 100").all()).results }),
   'POST /api/sugestoes': async (env, req) => {
@@ -421,7 +536,7 @@ const API = {
     const u = await env.DB.prepare('SELECT * FROM uso_ia WHERE mes=?').bind(mes).first();
     const ia = await env.DB.prepare("SELECT COUNT(*) n FROM mensagens WHERE regra='ia' AND criado_em>=?").bind(mes + '-01').first();
     return resposta({
-      atendimento: c.atendimento, modo: c.modo, ia_ligada: c.ia_ligada === '1', modelo_ia: c.modelo_ia, limite_ia_mes: +c.limite_ia_mes, max_novos_dia: +c.max_novos_dia, numero_aviso: c.numero_aviso, espera_min: +c.espera_min, espera_max: +c.espera_max,
+      atendimento: c.atendimento, fluxo_padrao: c.fluxo_padrao, modo: c.modo, ia_ligada: c.ia_ligada === '1', modelo_ia: c.modelo_ia, limite_ia_mes: +c.limite_ia_mes, max_novos_dia: +c.max_novos_dia, numero_aviso: c.numero_aviso, espera_min: +c.espera_min, espera_max: +c.espera_max,
       uso: { mes, chamadas: u?.chamadas || 0, tokens_entrada: u?.tokens_in || 0, tokens_saida: u?.tokens_out || 0, falhas: u?.falhas || 0, respostas_ia: ia.n },
       segredos: { orkesio: ork.configurada(env), webhook: !!env.ORKESIO_WEBHOOK_SECRET, ia: !!env.AI },
     });
@@ -430,6 +545,7 @@ const API = {
     const b = await lerJson(req), stmts = [];
     if (b.modo !== undefined) { if (b.modo === 'real' && !ork.configurada(env)) throw new Erro('Configure as credenciais da Orkesio antes de ligar o modo real.'); stmts.push(setCfg(env, 'modo', b.modo === 'real' ? 'real' : 'teste')); }
     if (b.atendimento !== undefined) { if (!['todos', 'leads', 'desligado'].includes(b.atendimento)) throw new Erro('Opção inválida.'); stmts.push(setCfg(env, 'atendimento', b.atendimento)); }
+    if (b.fluxo_padrao !== undefined) stmts.push(setCfg(env, 'fluxo_padrao', /^[a-z0-9]{0,20}$/i.test(b.fluxo_padrao) ? b.fluxo_padrao : ''));
     if (b.ia_ligada !== undefined) stmts.push(setCfg(env, 'ia_ligada', b.ia_ligada ? '1' : '0'));
     if (b.modelo_ia) { if (!/^@cf\/[\w.\/-]+$/.test(b.modelo_ia)) throw new Erro('Nome de modelo inválido.'); stmts.push(setCfg(env, 'modelo_ia', b.modelo_ia)); }
     if (b.limite_ia_mes !== undefined) stmts.push(setCfg(env, 'limite_ia_mes', Math.max(0, Math.min(100000, parseInt(b.limite_ia_mes, 10) || 0))));
@@ -457,6 +573,7 @@ const API = {
   'POST /api/envios/tentar': async (env, req) => { const { id } = await lerJson(req); await env.DB.prepare("UPDATE envios SET status='pendente', tentativas=0, criado_em=? WHERE id=? AND status='falha'").bind(agora(), id).run(); await processaEnvios(env); return resposta({ ok: true }); },
   'GET /api/avisos': async (env) => resposta({ avisos: (await env.DB.prepare('SELECT * FROM avisos ORDER BY id DESC LIMIT 100').all()).results }),
   'POST /api/avisos/lidos': async (env) => { await env.DB.prepare('UPDATE avisos SET lido=1 WHERE lido=0').run(); return resposta({ ok: true }); },
+  'POST /api/teste/campanhas': async (env) => { const c = await cfg(env); if (modoReal(env, c)) throw new Erro('Só no modo teste.'); await rodaCampanhas(env, true); await processaEnvios(env); return resposta({ ok: true }); },
   // modo teste: simula uma mensagem chegando, pelo mesmo caminho do webhook (inclusive evento repetido)
   'POST /api/teste/mensagem': async (env, req, url, ctx) => {
     const b = await lerJson(req), tel = soDigitos(b.telefone);
@@ -500,6 +617,7 @@ export default {
   },
   async scheduled(ev, env) {
     await garanteEsquema(env);
+    await rodaCampanhas(env);
     await processaEnvios(env);
     const min = new Date(ev.scheduledTime).getUTCMinutes(), hora = new Date(ev.scheduledTime).getUTCHours();
     await env.DB.prepare("UPDATE envios SET status='falha', erro='ficou travado; confira no WhatsApp antes de reenviar' WHERE status='enviando' AND criado_em<?").bind(new Date(Date.now() - 15 * 6e4).toISOString()).run();

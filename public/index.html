@@ -28,6 +28,7 @@
   <nav class="abas" id="abas">
     <button data-aba="painel" class="on">Painel</button>
     <button data-aba="conversas">Conversas</button>
+    <button data-aba="campanhas">Campanhas</button>
     <button data-aba="fluxo">Fluxo</button>
     <button data-aba="treinar">Treinar atendente</button>
     <button data-aba="midias">Mídias</button>
@@ -48,7 +49,18 @@
     <div class="kanban" id="kanban"></div>
   </section>
 
+  <section id="campanhas" class="aba" hidden>
+    <p class="dica">Cada campanha manda a <b>primeira mensagem do roteiro</b> para os contatos importados, <b>um por vez</b>, com intervalo sorteado e limite por dia. Quando a pessoa responde, o robô segue o roteiro e a IA cobre o que fugir dele. Só entra quem tem na planilha <b>como e quando autorizou</b> o contato.</p>
+    <div class="barra"><button class="bt" id="btCamp">+ Nova campanha</button><button class="bt sec" id="btRodar" hidden>Rodar agora (teste)</button></div>
+    <div id="listaCamp"></div>
+  </section>
+
   <section id="fluxo" class="aba" hidden>
+    <div class="cartao"><h2>Roteiros de venda</h2><p class="sub">Passo a passo da conversa até a venda. Cada passo tem a mensagem (várias versões, uma por linha; use {, nome} e {planos}) e o objetivo que a IA persegue quando a pessoa foge do roteiro.</p>
+      <div id="roteiros"></div>
+      <div class="linha" style="flex-wrap:wrap;margin-top:10px"><button class="bt sec" id="btRoteiro">+ Novo roteiro</button>
+      <label style="margin:0">Quem chamar pelo anúncio segue:</label><select id="fluxoPadrao" style="width:auto"></select></div></div>
+    <h2 style="margin:16px 0 8px">Respostas automáticas por palavra-chave</h2>
     <p class="dica">Ordem que o robô segue em cada mensagem: <b>1)</b> pedido para sair → <b>2)</b> pedido de atendimento humano → <b>3)</b> suas regras abaixo (a primeira que bater) → <b>4)</b> vídeo → <b>5)</b> preço → <b>6)</b> primeira mensagem → <b>7)</b> se nada bater, a IA responde com o treinamento. Teste no simulador (Treinar atendente) e toque em <b>Publicar</b>.</p>
     <div class="barra"><button class="bt" id="btRegra">+ Nova regra</button><button class="bt sec" id="btPubFluxo">Publicar</button></div>
     <div id="regras"></div>
@@ -67,7 +79,7 @@
       <div class="cartao sim">
         <h2>Simulador</h2>
         <p class="sub">Testa o rascunho. Nada é enviado.</p>
-        <div class="linha"><input id="simNome" placeholder="Nome do cliente (opcional)"></div>
+        <div class="linha"><input id="simNome" placeholder="Nome do cliente (opcional)"><select id="simFluxo" style="width:auto"><option value="">Sem roteiro</option></select></div>
         <div id="simChat" class="chat"></div>
         <form id="fSim" class="enviar"><input id="simMsg" placeholder="Escreva como se fosse o cliente" autocomplete="off"><button class="bt">Enviar</button></form>
         <button class="lnk" id="simLimpa">Limpar conversa</button>

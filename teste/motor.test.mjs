@@ -29,4 +29,7 @@ assert.equal(await assinaturaOk(seg, h(await assina('msg_1', ts - 600, '{"a":1}'
 t('regra do fluxo: lead quente', () => { const d = decide('beleza, como faço pra assinar?', ana, [{ direcao: 'out' }], T); assert.equal(d.regra, 'fluxo:Lead quente'); assert.ok(d.quente && d.humano); assert.equal(d.etapa, 'negociacao'); });
 t('regra criada por você com mídia', () => { const T2 = { ...T, fluxo: [{ nome: 'Agenda', ativo: true, palavras: 'agenda online', respostas: 'Tem sim{, nome}!', midia: 'video', etapa: 'demo', depois: 'continuar' }] }; const d = decide('vocês têm agenda online?', ana, [{ direcao: 'out' }], T2); assert.equal(d.acoes[0].texto, 'Tem sim, Ana!'); assert.equal(d.acoes[1].tipo, 'video'); assert.ok(!d.pausar); });
 t('regra desligada é ignorada', () => { const T2 = { ...T, fluxo: [{ nome: 'X', ativo: false, palavras: 'agenda online', respostas: 'x' }] }; assert.equal(decide('tem agenda online?', ana, [{ direcao: 'out' }], T2).regra, 'ia'); });
+t('IA no roteiro pode só avançar', () => { const r = confereIA({ resposta: '', avancar: true, chamar_humano: false }, T); assert.ok(r.ok && r.avancar); });
+t('pedido do roteiro diz o próximo passo', () => { const m = pedidoIA(T, ana, [], 'oi', { passos: T.fluxos[0].passos, passo: 1 }); assert.match(m[0].content, /Próximo passo: "Mostrar o produto"/); });
+t('{planos} vira a tabela', () => { assert.match(comNome('Planos:\n{planos}', ana, T), /Básico\* — R\$ 19,90/); });
 console.log(`\n${ok} testes ok`);

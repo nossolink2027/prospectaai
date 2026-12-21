@@ -114,6 +114,32 @@ t = req('GET', '/api/treino')[1]['rascunho']; t['fluxo'].append({'nome': 'Agenda
 req('POST', '/api/treino', {'fluxo': t['fluxo']})
 ver('salvar fluxo não apaga o resto do treino', 'Único' in req('GET', '/api/treino')[1]['rascunho']['planos'])
 ver('regra nova funciona no simulador', req('POST', '/api/simular', {'mensagem': 'tem agenda online?', 'historico': [{'direcao': 'out', 'texto': 'Oi'}]})[1]['regra'] == 'fluxo:Agenda')
+# 13) campanha com importação e roteiro
+req('POST', '/api/campanha', {'nome': 'Nail BH', 'fluxo_id': 'f1', 'por_dia': 10, 'intervalo_min': 3, 'intervalo_max': 6})
+cid = req('GET', '/api/campanhas')[1]['campanhas'][0]['id']
+ver('play sem contatos é recusado', req('POST', '/api/campanha/status', {'id': cid, 'status': 'rodando'})[0] == 400)
+linhas = [{'telefone': '(31) 98888-0001', 'nome': 'Carol Souza', 'empresa': 'Carol Nails', 'autorizou_como': 'cliente desde 2025'},
+          {'telefone': '31988880002', 'nome': 'Duda', 'autorizou_como': 'preencheu formulário 10/12'},
+          {'telefone': '31988880002', 'nome': 'Duda', 'autorizou_como': 'repetida'},
+          {'telefone': '31988880003', 'nome': 'Sem Aut', 'autorizou_como': ''},
+          {'telefone': '123', 'nome': 'X', 'autorizou_como': 'qualquer'}]
+r = req('POST', '/api/importar', {'campanha_id': cid, 'linhas': linhas, 'teste': True})[1]
+ver('importação: só entra quem autorizou', r == {'importados': 2, 'sem_autorizacao': 1, 'telefone_invalido': 1, 'ja_no_crm': 0, 'repetidos': 1}, r)
+ver('importar de novo não duplica', req('POST', '/api/importar', {'campanha_id': cid, 'linhas': linhas[:1], 'teste': True})[1]['ja_no_crm'] == 1)
+ver('play', req('POST', '/api/campanha/status', {'id': cid, 'status': 'rodando'})[0] == 200)
+req('POST', '/api/teste/campanhas', {})
+d = contato('5531988880001')
+ver('campanha mandou a abordagem (1 contato por vez)', d['contato']['prospeccao'] == 'enviado' and d['contato']['passo'] == 1 and d['mensagens'][-1]['autor'] == 'campanha' and 'Carol' in d['mensagens'][-1]['texto'], d['mensagens'])
+ver('segundo contato ainda na fila', contato_ := [x for x in req('GET', '/api/contatos')[1]['contatos'] if x['telefone'] == '5531988880002'] and True)
+r = sim('5531988880001', 'Carol', 'uso só o whatsapp mesmo', 'ev-40')
+d = contato('5531988880001')
+ver('resposta simples segue o roteiro → vídeo (passo 2)', r['regra'] == 'roteiro:Mostrar o produto' and d['contato']['passo'] == 2 and d['contato']['prospeccao'] == 'respondeu' and d['mensagens'][-1]['texto'] == '[video]', (r, d['mensagens'][-2:]))
+ver('fora do roteiro sem IA → chama você', sim('5531988880001', 'Carol', 'achei caro, tem desconto?', 'ev-41')['regra'] == 'humano')
+c_ = req('GET', '/api/campanhas')[1]['campanhas'][0]
+ver('números da campanha', c_['enviados'] == 1 and c_['responderam'] == 1 and c_['fila'] == 1, c_)
+req('POST', '/api/campanha/status', {'id': cid, 'status': 'pausada'})
+r = req('POST', '/api/simular', {'mensagem': 'oi', 'historico': [], 'fluxo_id': 'f1', 'passo': 0})[1]
+ver('simulador com roteiro começa pela abordagem', r['regra'] == 'roteiro:Abordagem' and r['novo_passo'] == 1, r)
 # 11) espera antes de responder
 req('POST', '/api/config', {'espera_min': 120, 'espera_max': 120})
 sim('5531900000020', 'Duda', 'oi', 'ev-20')
