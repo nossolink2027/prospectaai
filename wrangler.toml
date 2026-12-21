@@ -1,0 +1,27 @@
+name = "prospecta"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+
+[assets]
+directory = "./public"
+binding = "ASSETS"
+run_worker_first = true
+
+[[d1_databases]]
+binding = "DB"
+database_name = "prospecta"
+database_id = "COLOQUE_AQUI_O_ID_DO_BANCO"
+migrations_dir = "migrations"
+
+# IA da própria Cloudflare (plano grátis com cota diária)
+[ai]
+binding = "AI"
+
+# A cada minuto: envia o que ficou pendente e confere a conexão
+[triggers]
+crons = ["* * * * *"]
+
+[observability]
+enabled = true
+
+# Segredos (NUNCA aqui): wrangler secret put ADMIN_SENHA / SEGREDO / ORKESIO_URL / ORKESIO_TOKEN / ORKESIO_INBOX / ORKESIO_WEBHOOK_SECRET

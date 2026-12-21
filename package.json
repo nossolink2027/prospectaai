@@ -1,0 +1,3 @@
+{ "name": "prospecta", "private": true, "type": "module",
+  "scripts": { "dev": "wrangler dev", "deploy": "wrangler deploy", "teste": "node teste/motor.test.mjs" },
+  "devDependencies": { "wrangler": "^4" } }

@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0E1A66">
+<title>Prospecta</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<div id="login" class="login" hidden>
+  <form id="fLogin" class="cartao">
+    <h1>Prospecta</h1>
+    <p class="sub">Atendimento e CRM pelo WhatsApp</p>
+    <label>Senha<input type="password" name="senha" autocomplete="current-password" required></label>
+    <button class="bt">Entrar</button>
+    <p class="erro" id="eLogin"></p>
+  </form>
+</div>
+
+<div id="app" hidden>
+  <header class="topo">
+    <b>Prospecta</b>
+    <span id="selo" class="selo"></span>
+    <button id="btAvisos" class="sino" aria-label="Avisos">🔔<i id="nAvisos"></i></button>
+  </header>
+  <nav class="abas" id="abas">
+    <button data-aba="conversas" class="on">Conversas</button>
+    <button data-aba="treinar">Treinar atendente</button>
+    <button data-aba="midias">Mídias</button>
+    <button data-aba="conexao">Conexão</button>
+    <button data-aba="ajustes">Uso e ajustes</button>
+  </nav>
+
+  <section id="conversas" class="aba">
+    <div class="barra">
+      <input id="busca" placeholder="Buscar nome ou telefone">
+      <button class="bt sec" id="btNovo">+ Contato autorizado</button>
+      <button class="bt sec" id="btSimMsg" hidden>Simular mensagem</button>
+    </div>
+    <div class="kanban" id="kanban"></div>
+  </section>
+
+  <section id="treinar" class="aba" hidden>
+    <p class="dica">Tudo aqui é o que a atendente sabe. Ela só oferece o que estiver escrito. Teste no simulador e toque em <b>Publicar</b> para valer nas conversas.</p>
+    <div class="duas">
+      <form id="fTreino" class="cartao"></form>
+      <div class="cartao sim">
+        <h2>Simulador</h2>
+        <p class="sub">Testa o rascunho. Nada é enviado.</p>
+        <div class="linha"><input id="simNome" placeholder="Nome do cliente (opcional)"></div>
+        <div id="simChat" class="chat"></div>
+        <form id="fSim" class="enviar"><input id="simMsg" placeholder="Escreva como se fosse o cliente" autocomplete="off"><button class="bt">Enviar</button></form>
+        <button class="lnk" id="simLimpa">Limpar conversa</button>
+        <h3>Sugestões de regra</h3>
+        <div id="sugestoes"></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="midias" class="aba" hidden>
+    <p class="dica">O robô sempre usa o arquivo mais recente de cada tipo. Para trocar, é só enviar outro.</p>
+    <div class="grade3">
+      <div class="cartao"><h2>Vídeo de demonstração</h2><p class="sub">MP4, até 16 MB</p><input type="file" accept="video/mp4" data-papel="video"></div>
+      <div class="cartao"><h2>Seu áudio</h2><p class="sub">Vai como mensagem de voz. OGG, MP3 ou M4A, até 16 MB</p><input type="file" accept="audio/*" data-papel="voz">
+        <button class="bt sec" id="btGravar">🎙️ Gravar agora</button></div>
+      <div class="cartao"><h2>Apresentação</h2><p class="sub">PDF, JPG ou PNG, até 16 MB</p><input type="file" accept="application/pdf,image/jpeg,image/png" data-papel="apresentacao"></div>
+    </div>
+    <div class="cartao"><h2>Arquivos enviados</h2><div id="listaMidias"></div></div>
+  </section>
+
+  <section id="conexao" class="aba" hidden><div class="cartao" id="conexaoBox"></div></section>
+
+  <section id="ajustes" class="aba" hidden>
+    <div class="duas">
+      <form id="fCfg" class="cartao"></form>
+      <div class="cartao"><h2>Uso da IA neste mês</h2><div id="uso"></div></div>
+    </div>
+    <div class="cartao"><h2>Envios</h2><p class="sub">Pendentes, enviados e com falha</p><div id="envios"></div></div>
+  </section>
+
+  <div id="painel" class="painel" hidden></div>
+  <div id="modal" class="modal" hidden></div>
+  <div id="toast" class="toast" hidden></div>
+</div>
+<script src="/app.js"></script>
+</body>
+</html>

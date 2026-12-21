@@ -1,0 +1,461 @@
+// Prospecta — robô de atendimento e CRM pelo WhatsApp (Cloudflare Worker + D1 + Workers AI + Orkesio)
+import { SEGURANCA, Erro, resposta, erro, lerJson, agora, mesAtual, hoje, aleatorio, sha256, igual, texto, soDigitos, telefoneOk, assinaturaOk } from './util.js';
+import { decide, pedidoIA, confereIA, separaNome, TREINO_PADRAO, FRASE_HUMANO } from './motor.js';
+import * as ork from './orkesio.js';
+
+const ETAPAS = ['novo', 'conversa', 'demo', 'negociacao', 'fechou', 'perdido'];
+const CFG_PADRAO = { modo: 'teste', ia_ligada: '1', modelo_ia: '@cf/meta/llama-3.3-70b-instruct-fp8-fast', limite_ia_mes: '1500', max_novos_dia: '15', numero_aviso: '' };
+
+/* ---------------- configuração ---------------- */
+async function cfg(env) {
+  const { results } = await env.DB.prepare('SELECT chave, valor FROM config').all();
+  const c = { ...CFG_PADRAO };
+  for (const r of results) c[r.chave] = r.valor;
+  return c;
+}
+const setCfg = (env, chave, valor) => env.DB.prepare('INSERT INTO config (chave,valor) VALUES (?,?) ON CONFLICT(chave) DO UPDATE SET valor=excluded.valor').bind(chave, String(valor));
+const treino = (c, qual = 'publicado') => { try { return { ...TREINO_PADRAO, ...JSON.parse(c[`treino_${qual}`] || '{}') }; } catch { return { ...TREINO_PADRAO }; } };
+const modoReal = (env, c) => ork.configurada(env) && c.modo === 'real';
+const aviso = (env, tipo, txt, contatoId = null) => env.DB.prepare('INSERT INTO avisos (tipo,texto,contato_id,criado_em) VALUES (?,?,?,?)').bind(tipo, txt, contatoId, agora()).run();
+
+/* ---------------- login do administrador ---------------- */
+async function sessao(env, req) {
+  const tk = (req.headers.get('Cookie') || '').match(/(?:^|;\s*)pp=([a-f0-9]{64})/)?.[1];
+  if (!tk) return false;
+  const r = await env.DB.prepare('SELECT expira FROM sessoes WHERE token_hash=?').bind(await sha256(tk)).first();
+  return !!r && r.expira > Date.now();
+}
+async function entrar(env, req, url) {
+  const ip = await sha256(`${env.SEGREDO}|${req.headers.get('CF-Connecting-IP') || 'local'}|${Math.floor(Date.now() / 9e5)}`);
+  const t = await env.DB.prepare('INSERT INTO tentativas (chave,total,expira) VALUES (?,1,?) ON CONFLICT(chave) DO UPDATE SET total=total+1 RETURNING total').bind(ip, Date.now() + 9e5).first();
+  if (t.total > 5) throw new Erro('Muitas tentativas. Espere 15 minutos.', 429);
+  const { senha } = await lerJson(req);
+  if (!env.ADMIN_SENHA || !env.SEGREDO) throw new Erro('Configure os segredos ADMIN_SENHA e SEGREDO na Cloudflare.', 503);
+  if (!igual(String(senha || ''), env.ADMIN_SENHA)) throw new Erro('Senha incorreta.', 401);
+  const tk = aleatorio(32);
+  await env.DB.batch([
+    env.DB.prepare('INSERT INTO sessoes (token_hash,expira) VALUES (?,?)').bind(await sha256(tk), Date.now() + 30 * 864e5),
+    setCfg(env, 'base_url', url.origin),
+  ]);
+  return resposta({ ok: true }, 200, { 'Set-Cookie': `pp=${tk}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=2592000` });
+}
+
+/* ---------------- contatos e mensagens ---------------- */
+async function contatoPorTelefone(env, tel, dados = {}) {
+  let c = await env.DB.prepare('SELECT * FROM contatos WHERE telefone=?').bind(tel).first();
+  if (c) return c;
+  const n = agora(), id = aleatorio(12);
+  await env.DB.prepare(`INSERT INTO contatos (id,telefone,chat_id,nome,empresa,origem,campanha,autorizou_em,autorizou_como,chamou_primeiro,teste,criado_em,atualizado_em)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(telefone) DO NOTHING`)
+    .bind(id, tel, dados.chat_id || null, dados.nome || '', dados.empresa || '', dados.origem || '', dados.campanha || '', dados.autorizou_em || null,
+      dados.autorizou_como || '', dados.chamou_primeiro ? 1 : 0, dados.teste ? 1 : 0, n, n).run();
+  return env.DB.prepare('SELECT * FROM contatos WHERE telefone=?').bind(tel).first();
+}
+const historico = async (env, id, n = 12) => (await env.DB.prepare('SELECT direcao,autor,texto,tipo FROM mensagens WHERE contato_id=? ORDER BY id DESC LIMIT ?').bind(id, n).all()).results.reverse();
+
+/* ---------------- IA (Workers AI) com limite mensal ---------------- */
+async function chamaIA(env, c, t, contato, hist, msg) {
+  if (c.ia_ligada !== '1') return { ok: false, motivo: 'IA desligada' };
+  const mes = mesAtual();
+  const u = await env.DB.prepare('SELECT chamadas FROM uso_ia WHERE mes=?').bind(mes).first();
+  if ((u?.chamadas || 0) >= +c.limite_ia_mes) {
+    if (c.aviso_limite !== mes) await env.DB.batch([setCfg(env, 'aviso_limite', mes), env.DB.prepare('INSERT INTO avisos (tipo,texto,criado_em) VALUES (?,?,?)').bind('ia', `Limite mensal da IA atingido (${c.limite_ia_mes} chamadas). Perguntas abertas vão para você.`, agora())]);
+    return { ok: false, motivo: 'limite mensal da IA' };
+  }
+  if (!env.AI) return { ok: false, motivo: 'IA indisponível' };
+  const conta = (campos) => env.DB.prepare(`INSERT INTO uso_ia (mes,chamadas,tokens_in,tokens_out,falhas) VALUES (?,1,?,?,?) ON CONFLICT(mes) DO UPDATE SET chamadas=chamadas+1, tokens_in=tokens_in+excluded.tokens_in, tokens_out=tokens_out+excluded.tokens_out, falhas=falhas+excluded.falhas`).bind(mes, campos.i || 0, campos.o || 0, campos.f || 0).run();
+  try {
+    const pedido = {
+      messages: pedidoIA(t, contato, hist, msg), max_tokens: 300, temperature: 0.4,
+      response_format: { type: 'json_schema', json_schema: { type: 'object', properties: { resposta: { type: 'string' }, chamar_humano: { type: 'boolean' } }, required: ['resposta', 'chamar_humano'] } },
+    };
+    const r = await Promise.race([env.AI.run(c.modelo_ia, pedido), new Promise((_, n) => setTimeout(() => n(new Error('tempo esgotado')), 15000))]);
+    await conta({ i: r?.usage?.prompt_tokens, o: r?.usage?.completion_tokens });
+    return confereIA(r?.response ?? r, t);
+  } catch (e) {
+    console.error('ia', e?.message);
+    await conta({ f: 1 });
+    return { ok: false, motivo: 'IA indisponível' };
+  }
+}
+
+/* Decide a resposta (usado pelo robô e pelo simulador). Não grava nada. */
+async function pensa(env, c, t, contato, hist, msg) {
+  const d = decide(msg, contato, hist, t);
+  if (d.usarIA) {
+    const ia = await chamaIA(env, c, t, contato, hist, msg);
+    if (ia.ok) return { ...d, regra: 'ia', acoes: [{ tipo: 'texto', texto: ia.resposta }] };
+    return { ...d, regra: 'humano', motivo: ia.motivo, pausar: true, humano: true, acoes: [{ tipo: 'texto', texto: FRASE_HUMANO }] };
+  }
+  return d;
+}
+
+/* ---------------- recebimento (webhook real ou simulado) ---------------- */
+async function recebe(env, ctx, m) {
+  const c = await cfg(env);
+  const { nome, empresa } = separaNome(m.nome);
+  let contato = await contatoPorTelefone(env, m.telefone, { chat_id: m.chat_id, nome, empresa, origem: m.origem || 'whatsapp', campanha: m.campanha, chamou_primeiro: 1, teste: m.teste });
+  const ins = await env.DB.prepare('INSERT INTO mensagens (contato_id,direcao,autor,tipo,texto,ext_id,criado_em) VALUES (?,?,?,?,?,?,?) ON CONFLICT(ext_id) DO NOTHING RETURNING id')
+    .bind(contato.id, 'in', 'cliente', m.tipo || 'texto', m.texto, m.ext_id || null, agora()).first();
+  if (!ins) return { duplicado: true };
+  const sets = ['nao_lidas=nao_lidas+1', 'ultima_msg=?', 'atualizado_em=?'], vals = [m.texto.slice(0, 120), agora()];
+  if (!contato.chat_id && m.chat_id) { sets.push('chat_id=?'); vals.push(m.chat_id); }
+  if (!contato.nome && nome) { sets.push('nome=?'); vals.push(nome); }
+  if (!contato.empresa && empresa) { sets.push('empresa=?'); vals.push(empresa); }
+  if (m.origem === 'anuncio' && contato.origem !== 'anuncio') { sets.push("origem='anuncio'", 'campanha=?'); vals.push(m.campanha || contato.campanha); }
+  await env.DB.prepare(`UPDATE contatos SET ${sets.join(',')} WHERE id=?`).bind(...vals, contato.id).run();
+  contato = await env.DB.prepare('SELECT * FROM contatos WHERE id=?').bind(contato.id).first();
+
+  if (contato.optout) {           // voltou a chamar depois de pedir para sair: só avisa você, o robô não responde
+    await aviso(env, 'mensagem', `${contato.nome || contato.telefone} (que tinha pedido para sair) mandou mensagem.`, contato.id);
+    return { regra: 'optout-silencio' };
+  }
+  if (!contato.bot_ativo) return { regra: 'pausado' };
+
+  const hist = await historico(env, contato.id);
+  const d = await pensa(env, c, treino(c), contato, hist.slice(0, -1), m.texto);
+  const upd = [];
+  if (d.optout) upd.push("optout=1", "bot_ativo=0", "etapa='perdido'");
+  else if (d.pausar) upd.push('bot_ativo=0', 'humano_pedido=1');
+  if (!d.optout && contato.etapa === 'novo') upd.push("etapa='conversa'");
+  if (d.regra === 'video' && ['novo', 'conversa'].includes(contato.etapa)) upd.push("etapa='demo'");
+  if (upd.length) await env.DB.prepare(`UPDATE contatos SET ${upd.join(',')} WHERE id=?`).bind(contato.id).run();
+  if (d.humano) await aviso(env, 'humano', `${contato.nome || contato.empresa || contato.telefone} precisa de você${d.motivo ? ` (${d.motivo})` : ''}: "${m.texto.slice(0, 80)}"`, contato.id);
+
+  const base = m.evento_id || m.ext_id || aleatorio(8);
+  const stmts = d.acoes.map((a, i) => env.DB.prepare('INSERT INTO envios (contato_id,tipo,conteudo,autor,chave,criado_em) VALUES (?,?,?,?,?,?) ON CONFLICT(chave) DO NOTHING')
+    .bind(contato.id, a.tipo, JSON.stringify({ ...a, regra: d.regra, final: d.optout || d.pausar }), 'robo', `${base}:${i}`, agora()));
+  if (stmts.length) await env.DB.batch(stmts);
+  const p = processaEnvios(env, contato.id);
+  ctx?.waitUntil ? ctx.waitUntil(p) : await p;
+  if (d.humano && c.numero_aviso && modoReal(env, c)) ctx?.waitUntil?.(ork.envia(env, c.numero_aviso, { tipo: 'texto', texto: `🔔 Prospecta: ${contato.nome || contato.telefone} pediu atendimento humano.` }, `aviso:${base}`).catch(() => {}));
+  return { regra: d.regra, acoes: d.acoes.length };
+}
+
+/* ---------------- envios (fila sem duplicar) ---------------- */
+async function processaEnvios(env, contatoId = null) {
+  const c = await cfg(env), real = modoReal(env, c);
+  const { results } = await env.DB.prepare(`SELECT * FROM envios WHERE status='pendente' AND tentativas<5 ${contatoId ? 'AND contato_id=?' : ''} ORDER BY id LIMIT 25`).bind(...(contatoId ? [contatoId] : [])).all();
+  for (const e of results) {
+    const pego = await env.DB.prepare("UPDATE envios SET status='enviando' WHERE id=? AND status='pendente' RETURNING id").bind(e.id).first();
+    if (!pego) continue;                                    // outro processo já pegou
+    const fim = (status, extra = {}) => env.DB.prepare('UPDATE envios SET status=?, erro=?, ext_id=?, simulado=?, enviado_em=?, tentativas=tentativas+? WHERE id=?')
+      .bind(status, extra.erro || '', extra.ext_id || null, extra.simulado ? 1 : 0, status === 'enviado' ? agora() : null, extra.tentou ? 1 : 0, e.id).run();
+    const k = await env.DB.prepare('SELECT * FROM contatos WHERE id=?').bind(e.contato_id).first();
+    const it = JSON.parse(e.conteudo);
+    if (!k) { await fim('cancelado', { erro: 'contato apagado' }); continue; }
+    if (e.autor === 'robo' && !it.final && (k.optout || !k.bot_ativo)) { await fim('cancelado', { erro: 'robô pausado ou contato saiu' }); continue; }
+    if (e.autor === 'robo' && Date.now() - Date.parse(e.criado_em) > 30 * 6e4) { await fim('cancelado', { erro: 'resposta perdeu o sentido (mais de 30 min)' }); continue; }
+    if (e.tipo !== 'texto') {
+      const md = await env.DB.prepare('SELECT id,tipo,nome FROM midias WHERE papel=? ORDER BY criada_em DESC LIMIT 1').bind(e.tipo).first();
+      if (!md) { await fim('falha', { erro: `nenhum arquivo de ${e.tipo} cadastrado` }); await aviso(env, 'midia', `Cadastre o arquivo de ${e.tipo} em Mídias: o robô tentou enviar e não tinha.`, k.id); continue; }
+      it.url = `${c.base_url}/m/${md.id}`; it.nome = md.nome;
+    }
+    const registra = (ext) => env.DB.batch([
+      env.DB.prepare('INSERT INTO mensagens (contato_id,direcao,autor,tipo,texto,regra,ext_id,criado_em) VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(ext_id) DO NOTHING')
+        .bind(k.id, 'out', e.autor, e.tipo, it.texto || `[${e.tipo}]`, it.regra || '', ext, agora()),
+      env.DB.prepare('UPDATE contatos SET ultima_msg=?, atualizado_em=? WHERE id=?').bind((it.texto || `[${e.tipo}]`).slice(0, 120), agora(), k.id),
+    ]);
+    if (!real || k.teste) { await fim('enviado', { simulado: true }); await registra(`sim:${e.id}`); continue; }
+    try {
+      const r = await ork.envia(env, k.chat_id || k.telefone, it, e.chave);
+      await fim('enviado', { ext_id: r.id }); await registra(r.id || `env:${e.id}`);
+    } catch (x) {
+      const s = x.status || 0;
+      if (s === 429 || s === 503 || s >= 500 || !s) {
+        await fim('pendente', { erro: x.message, tentou: true });
+        if (s === 503) await aviso(env, 'conexao', 'WhatsApp desconectado: envios aguardando. Reconecte em Conexão.');
+      } else {
+        await fim('falha', { erro: x.message });
+        if (/new_chat_limit|account_restricted/.test(x.codigo || '')) await aviso(env, 'limite', `O WhatsApp limitou conversas novas (${x.codigo}). O robô segura envios para contatos novos até liberar.`, k.id);
+      }
+    }
+  }
+}
+
+/* ---------------- webhook da Orkesio ---------------- */
+function leEvento(ev) {
+  const tipo = ev.type || ev.event || '', d = ev.data || ev.payload || ev;
+  const chat = String(d.chat_id || d.chat?.id || d.from || '');
+  const ref = d.referral || d.context?.referral || d.external_ad_reply || d.context?.external_ad_reply || d.ad || null;
+  return {
+    tipo, d, chat, grupo: /@g\.us$/.test(chat),
+    telefone: soDigitos(d.phone || d.sender_phone || chat),
+    saida: d.direction === 'out' || d.from_me === true || d.fromMe === true,
+    pelaApi: d.sent_by === 'api' || d.track_source === 'prospecta',
+    texto: texto(d.text || d.body || d.caption || d.transcription || d.content?.text || '', 4000),
+    nome: d.sender_name || d.push_name || d.pushName || d.contact?.name || '',
+    origem: ref ? 'anuncio' : '', campanha: ref ? texto(ref.headline || ref.title || ref.source_id || ref.source_url || 'anúncio', 120) : '',
+  };
+}
+async function webhook(env, req, ctx) {
+  const corpo = await req.text();
+  if (!(await assinaturaOk(env.ORKESIO_WEBHOOK_SECRET, req.headers, corpo))) return new Response('assinatura inválida', { status: 401 });
+  const id = req.headers.get('webhook-id');
+  const novo = await env.DB.prepare('INSERT INTO eventos (id,recebido_em) VALUES (?,?) ON CONFLICT(id) DO NOTHING RETURNING id').bind(id, agora()).first();
+  if (!novo) return new Response('ok (repetido)');
+  try {
+    await trataEvento(env, ctx, JSON.parse(corpo), id);
+    return new Response('ok');
+  } catch (e) {
+    await env.DB.prepare('DELETE FROM eventos WHERE id=?').bind(id).run();   // deixa a Orkesio tentar de novo
+    throw e;
+  }
+}
+async function trataEvento(env, ctx, ev, id) {
+  const e = leEvento(ev), d = e.d;
+  if (e.tipo === 'inbox.status') {
+    await setCfg(env, 'conexao_status', d.status || '').run();
+    if (['disconnected', 'logged_out', 'banned'].includes(d.status) || ['logged_out', 'banned'].includes(d.reason)) await aviso(env, 'conexao', `WhatsApp desconectou (${d.reason || d.status}). Reconecte em Conexão.`);
+    return;
+  }
+  if (/^message\.(status|failed)$/.test(e.tipo)) {
+    const falhou = e.tipo === 'message.failed' || d.status === 'failed';
+    if (falhou && (d.track_id || d.id)) await env.DB.prepare("UPDATE envios SET status='falha', erro=? WHERE chave=? OR ext_id=?").bind(texto(d.error?.message || d.reason || 'falhou no WhatsApp', 200), d.track_id || '', d.id || '').run();
+    return;
+  }
+  if (!/^message\.(received|sent)$/.test(e.tipo) || e.grupo || !telefoneOk(e.telefone)) return;
+  if (e.saida) {
+    if (e.pelaApi) return;
+    // você respondeu pelo celular: o robô pausa nessa conversa até você devolver
+    const k = await contatoPorTelefone(env, e.telefone, { chat_id: e.chat, origem: 'manual' });
+    await env.DB.batch([
+      env.DB.prepare("UPDATE contatos SET bot_ativo=0, ultima_msg=?, atualizado_em=?, etapa=CASE WHEN etapa='novo' THEN 'conversa' ELSE etapa END WHERE id=?").bind(e.texto.slice(0, 120), agora(), k.id),
+      env.DB.prepare('INSERT INTO mensagens (contato_id,direcao,autor,tipo,texto,ext_id,criado_em) VALUES (?,?,?,?,?,?,?) ON CONFLICT(ext_id) DO NOTHING').bind(k.id, 'out', 'humano', 'texto', e.texto, d.id || null, agora()),
+    ]);
+    return;
+  }
+  if (!e.texto) return;
+  await recebe(env, ctx, { telefone: e.telefone, chat_id: e.chat, nome: e.nome, texto: e.texto, ext_id: d.id || null, evento_id: id, origem: e.origem, campanha: e.campanha, tipo: d.type === 'voice' ? 'voz' : 'texto' });
+}
+
+/* ---------------- mídias (guardadas no D1, em partes de 1 MB) ---------------- */
+const PAPEIS = { video: /^video\/mp4$/, voz: /^audio\//, apresentacao: /^(application\/pdf|image\/(jpeg|png))$/ };
+async function enviaMidia(env, req, url) {
+  const papel = url.searchParams.get('papel'), tipo = (req.headers.get('Content-Type') || '').split(';')[0];
+  if (!PAPEIS[papel]?.test(tipo)) throw new Erro('Formato não aceito: vídeo MP4, áudio (OGG, MP3, M4A) ou apresentação PDF/JPG/PNG.');
+  const buf = new Uint8Array(await req.arrayBuffer());
+  if (!buf.length || buf.length > 16 * 1024 * 1024) throw new Erro('Arquivo vazio ou maior que 16 MB (limite do WhatsApp).');
+  const id = aleatorio(16), P = 1024 * 1024, partes = Math.ceil(buf.length / P);
+  const stmts = [env.DB.prepare('INSERT INTO midias (id,papel,nome,tipo,bytes,partes,criada_em) VALUES (?,?,?,?,?,?,?)').bind(id, papel, texto(url.searchParams.get('nome') || papel, 80), tipo, buf.length, partes, agora())];
+  for (let i = 0; i < partes; i++) stmts.push(env.DB.prepare('INSERT INTO midia_partes (midia_id,n,dados) VALUES (?,?,?)').bind(id, i, buf.slice(i * P, (i + 1) * P)));
+  await env.DB.batch(stmts);
+  return resposta({ ok: true, id });
+}
+async function serveMidia(env, id) {
+  const m = await env.DB.prepare('SELECT * FROM midias WHERE id=?').bind(id).first();
+  if (!m) return new Response('não encontrado', { status: 404 });
+  const { results } = await env.DB.prepare('SELECT dados FROM midia_partes WHERE midia_id=? ORDER BY n').bind(id).all();
+  const out = new Uint8Array(m.bytes); let o = 0;
+  for (const r of results) { const b = new Uint8Array(r.dados); out.set(b, o); o += b.length; }
+  return new Response(out, { headers: { 'Content-Type': m.tipo, 'Content-Length': String(m.bytes), 'Cache-Control': 'public, max-age=3600', 'X-Content-Type-Options': 'nosniff' } });
+}
+
+/* ---------------- API do painel ---------------- */
+const API = {
+  'GET /api/eu': async (env) => {
+    const c = await cfg(env);
+    return resposta({ ok: true, modo: modoReal(env, c) ? 'real' : 'teste', orkesio: ork.configurada(env), ia: !!env.AI });
+  },
+  'POST /api/sair': async (env, req) => {
+    const tk = (req.headers.get('Cookie') || '').match(/pp=([a-f0-9]{64})/)?.[1];
+    if (tk) await env.DB.prepare('DELETE FROM sessoes WHERE token_hash=?').bind(await sha256(tk)).run();
+    return resposta({ ok: true }, 200, { 'Set-Cookie': 'pp=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0' });
+  },
+  'GET /api/contatos': async (env) => {
+    const { results } = await env.DB.prepare('SELECT id,telefone,nome,empresa,origem,campanha,etapa,bot_ativo,humano_pedido,optout,nao_lidas,ultima_msg,teste,atualizado_em FROM contatos ORDER BY atualizado_em DESC LIMIT 500').all();
+    const av = await env.DB.prepare('SELECT COUNT(*) n FROM avisos WHERE lido=0').first();
+    return resposta({ contatos: results, etapas: ETAPAS, avisos: av.n });
+  },
+  'GET /api/contato': async (env, req, url) => {
+    const id = url.searchParams.get('id');
+    const k = await env.DB.prepare('SELECT * FROM contatos WHERE id=?').bind(id).first();
+    if (!k) throw new Erro('Contato não encontrado.', 404);
+    const { results } = await env.DB.prepare('SELECT id,direcao,autor,tipo,texto,regra,criado_em FROM mensagens WHERE contato_id=? ORDER BY id DESC LIMIT 200').bind(id).all();
+    const env2 = await env.DB.prepare("SELECT id,tipo,status,erro,simulado,criado_em FROM envios WHERE contato_id=? AND status IN ('pendente','enviando','falha') ORDER BY id DESC LIMIT 20").bind(id).all();
+    await env.DB.prepare('UPDATE contatos SET nao_lidas=0 WHERE id=?').bind(id).run();
+    return resposta({ contato: k, mensagens: results.reverse(), pendentes: env2.results });
+  },
+  'POST /api/contato': async (env, req) => {
+    const b = await lerJson(req), sets = [], vals = [];
+    if (b.etapa !== undefined) { if (!ETAPAS.includes(b.etapa)) throw new Erro('Etapa inválida.'); sets.push('etapa=?'); vals.push(b.etapa); }
+    if (b.bot_ativo !== undefined) { sets.push('bot_ativo=?', 'humano_pedido=0'); vals.push(b.bot_ativo ? 1 : 0); }
+    for (const f of ['nome', 'empresa', 'campanha']) if (b[f] !== undefined) { sets.push(`${f}=?`); vals.push(texto(b[f], 80)); }
+    if (b.optout === false) sets.push('optout=0');
+    if (!sets.length) throw new Erro('Nada para salvar.');
+    await env.DB.prepare(`UPDATE contatos SET ${sets.join(',')}, atualizado_em=? WHERE id=?`).bind(...vals, agora(), b.id).run();
+    return resposta({ ok: true });
+  },
+  'POST /api/contato/novo': async (env, req) => {
+    const b = await lerJson(req), tel = soDigitos(b.telefone);
+    if (!telefoneOk(tel)) throw new Erro('Telefone com DDI e DDD, só números. Ex.: 5531999998888');
+    if (texto(b.autorizou_como, 200).length < 5) throw new Erro('Diga como e quando a pessoa autorizou o contato pelo WhatsApp. Telefone de perfil público, sozinho, não vale.');
+    const ja = await env.DB.prepare('SELECT id FROM contatos WHERE telefone=?').bind(tel).first();
+    if (ja) throw new Erro('Esse telefone já está no CRM.');
+    const k = await contatoPorTelefone(env, tel, { nome: texto(b.nome, 40), empresa: texto(b.empresa, 60), origem: texto(b.origem, 20) || 'manual', campanha: texto(b.campanha, 120), autorizou_como: texto(b.autorizou_como, 200), autorizou_em: texto(b.autorizou_em, 30) || agora(), teste: !!b.teste });
+    return resposta({ ok: true, id: k.id });
+  },
+  // você enviando pela tela da conversa (texto, vídeo, áudio ou apresentação); conta como atendimento humano
+  'POST /api/enviar': async (env, req) => {
+    const b = await lerJson(req), c = await cfg(env);
+    const k = await env.DB.prepare('SELECT * FROM contatos WHERE id=?').bind(b.contato_id).first();
+    if (!k) throw new Erro('Contato não encontrado.', 404);
+    if (k.optout) throw new Erro('Essa pessoa pediu para não receber mensagens.');
+    if (!['texto', 'video', 'voz', 'apresentacao'].includes(b.tipo)) throw new Erro('Tipo inválido.');
+    if (b.tipo === 'texto' && !texto(b.texto)) throw new Erro('Escreva a mensagem.');
+    if (!/^[a-z0-9-]{8,64}$/i.test(b.chave || '')) throw new Erro('Chave de envio inválida.');
+    const jaFalou = await env.DB.prepare("SELECT 1 FROM mensagens WHERE contato_id=? LIMIT 1").bind(k.id).first();
+    if (!jaFalou) {                                                  // primeira mensagem para quem não chamou
+      if (!k.chamou_primeiro && !k.autorizou_como) throw new Erro('Sem registro de autorização para iniciar essa conversa.');
+      const n = await env.DB.prepare("SELECT COUNT(*) n FROM contatos c WHERE c.chamou_primeiro=0 AND (SELECT MIN(criado_em) FROM envios WHERE contato_id=c.id)>=?").bind(hoje() + 'T03:00:00').first();
+      if (n.n >= +c.max_novos_dia) throw new Erro(`Limite de ${c.max_novos_dia} conversas iniciadas por dia atingido (protege o número). Continue amanhã.`);
+      if (modoReal(env, c) && !k.teste) {
+        const l = await ork.limites(env).catch(() => null);
+        if (l && l.can_start_chats === false) throw new Erro(`O WhatsApp não está deixando abrir conversas novas agora (${l.restriction?.code || 'restrição'}). Tente mais tarde.`);
+      }
+    }
+    await env.DB.batch([
+      env.DB.prepare('INSERT INTO envios (contato_id,tipo,conteudo,autor,chave,criado_em) VALUES (?,?,?,?,?,?) ON CONFLICT(chave) DO NOTHING').bind(k.id, b.tipo, JSON.stringify({ tipo: b.tipo, texto: texto(b.texto) }), 'humano', 'h:' + b.chave, agora()),
+      env.DB.prepare("UPDATE contatos SET bot_ativo=0, humano_pedido=0, etapa=CASE WHEN etapa='novo' THEN 'conversa' ELSE etapa END WHERE id=?").bind(k.id),
+    ]);
+    await processaEnvios(env, k.id);
+    const s = await env.DB.prepare('SELECT status,erro,simulado FROM envios WHERE chave=?').bind('h:' + b.chave).first();
+    return resposta({ ok: true, envio: s });
+  },
+  'GET /api/treino': async (env) => { const c = await cfg(env); return resposta({ rascunho: treino(c, 'rascunho'), publicado: treino(c), publicado_em: c.treino_publicado_em || null }); },
+  'POST /api/treino': async (env, req) => {
+    const b = await lerJson(req, 128 * 1024), t = {};
+    for (const [k, v] of Object.entries(TREINO_PADRAO)) t[k] = typeof v === 'boolean' ? !!b[k] : texto(b[k] ?? v, 8000);
+    await setCfg(env, 'treino_rascunho', JSON.stringify(t)).run();
+    return resposta({ ok: true });
+  },
+  'POST /api/treino/publicar': async (env) => {
+    const c = await cfg(env);
+    await env.DB.batch([setCfg(env, 'treino_publicado', JSON.stringify(treino(c, 'rascunho'))), setCfg(env, 'treino_publicado_em', agora())]);
+    return resposta({ ok: true });
+  },
+  // simulador: testa o RASCUNHO, nada é enviado nem gravado como conversa
+  'POST /api/simular': async (env, req) => {
+    const b = await lerJson(req), c = await cfg(env);
+    const hist = (Array.isArray(b.historico) ? b.historico : []).slice(-10).map(m => ({ direcao: m.direcao === 'out' ? 'out' : 'in', texto: texto(m.texto, 600) }));
+    const contato = { nome: texto(b.nome, 30), empresa: texto(b.empresa, 60) };
+    const d = await pensa(env, c, treino(c, 'rascunho'), contato, hist, texto(b.mensagem, 600));
+    return resposta({ regra: d.regra, motivo: d.motivo || '', acoes: d.acoes, pausaria: d.pausar, optout: d.optout });
+  },
+  'GET /api/sugestoes': async (env) => resposta({ sugestoes: (await env.DB.prepare("SELECT * FROM sugestoes ORDER BY status='pendente' DESC, id DESC LIMIT 100").all()).results }),
+  'POST /api/sugestoes': async (env, req) => {
+    const b = await lerJson(req);
+    if (texto(b.correcao).length < 3) throw new Erro('Escreva como a atendente deveria responder.');
+    await env.DB.prepare('INSERT INTO sugestoes (pergunta,resposta,correcao,criada_em) VALUES (?,?,?,?)').bind(texto(b.pergunta, 600), texto(b.resposta, 1000), texto(b.correcao, 1000), agora()).run();
+    return resposta({ ok: true });
+  },
+  'POST /api/sugestoes/decidir': async (env, req) => {
+    const b = await lerJson(req), s = await env.DB.prepare("SELECT * FROM sugestoes WHERE id=? AND status='pendente'").bind(b.id).first();
+    if (!s) throw new Erro('Sugestão não encontrada.');
+    const stmts = [env.DB.prepare('UPDATE sugestoes SET status=? WHERE id=?').bind(b.aprovar ? 'aprovada' : 'recusada', s.id)];
+    if (b.aprovar) {
+      const c = await cfg(env), t = treino(c, 'rascunho');
+      t.regras = `${t.regras ? t.regras + '\n' : ''}- Quando perguntarem algo como "${s.pergunta}": ${texto(b.regra || s.correcao, 1000)}`;
+      stmts.push(setCfg(env, 'treino_rascunho', JSON.stringify(t)));
+    }
+    await env.DB.batch(stmts);
+    return resposta({ ok: true });
+  },
+  'GET /api/config': async (env) => {
+    const c = await cfg(env), mes = mesAtual();
+    const u = await env.DB.prepare('SELECT * FROM uso_ia WHERE mes=?').bind(mes).first();
+    const ia = await env.DB.prepare("SELECT COUNT(*) n FROM mensagens WHERE regra='ia' AND criado_em>=?").bind(mes + '-01').first();
+    return resposta({
+      modo: c.modo, ia_ligada: c.ia_ligada === '1', modelo_ia: c.modelo_ia, limite_ia_mes: +c.limite_ia_mes, max_novos_dia: +c.max_novos_dia, numero_aviso: c.numero_aviso,
+      uso: { mes, chamadas: u?.chamadas || 0, tokens_entrada: u?.tokens_in || 0, tokens_saida: u?.tokens_out || 0, falhas: u?.falhas || 0, respostas_ia: ia.n },
+      segredos: { orkesio: ork.configurada(env), webhook: !!env.ORKESIO_WEBHOOK_SECRET, ia: !!env.AI },
+    });
+  },
+  'POST /api/config': async (env, req) => {
+    const b = await lerJson(req), stmts = [];
+    if (b.modo !== undefined) { if (b.modo === 'real' && !ork.configurada(env)) throw new Erro('Configure as credenciais da Orkesio antes de ligar o modo real.'); stmts.push(setCfg(env, 'modo', b.modo === 'real' ? 'real' : 'teste')); }
+    if (b.ia_ligada !== undefined) stmts.push(setCfg(env, 'ia_ligada', b.ia_ligada ? '1' : '0'));
+    if (b.modelo_ia) { if (!/^@cf\/[\w.\/-]+$/.test(b.modelo_ia)) throw new Erro('Nome de modelo inválido.'); stmts.push(setCfg(env, 'modelo_ia', b.modelo_ia)); }
+    if (b.limite_ia_mes !== undefined) stmts.push(setCfg(env, 'limite_ia_mes', Math.max(0, Math.min(100000, parseInt(b.limite_ia_mes, 10) || 0))));
+    if (b.max_novos_dia !== undefined) stmts.push(setCfg(env, 'max_novos_dia', Math.max(0, Math.min(50, parseInt(b.max_novos_dia, 10) || 0))));
+    if (b.numero_aviso !== undefined) { const n = soDigitos(b.numero_aviso); if (n && !telefoneOk(n)) throw new Erro('Número de aviso inválido.'); stmts.push(setCfg(env, 'numero_aviso', n)); }
+    if (stmts.length) await env.DB.batch(stmts);
+    return resposta({ ok: true });
+  },
+  'GET /api/conexao': async (env) => {
+    if (!ork.configurada(env)) return resposta({ configurada: false, status: 'teste' });
+    try { const s = await ork.status(env); await setCfg(env, 'conexao_status', s.status || '').run(); return resposta({ configurada: true, ...pegaConexao(s) }); }
+    catch (e) { return resposta({ configurada: true, status: 'erro', erro: e.message }); }
+  },
+  'POST /api/conexao/conectar': async (env, req) => {
+    if (!ork.configurada(env)) throw new Erro('Configure as credenciais da Orkesio primeiro (veja o LEIAME).');
+    const b = await lerJson(req), tel = soDigitos(b.telefone);
+    if (tel && !telefoneOk(tel)) throw new Erro('Telefone com DDI, só números.');
+    return resposta(pegaConexao(await ork.conectar(env, tel)));
+  },
+  'GET /api/midias': async (env) => resposta({ midias: (await env.DB.prepare('SELECT id,papel,nome,tipo,bytes,criada_em FROM midias ORDER BY criada_em DESC').all()).results }),
+  'POST /api/midia': enviaMidia,
+  'POST /api/midia/apagar': async (env, req) => { const { id } = await lerJson(req); await env.DB.batch([env.DB.prepare('DELETE FROM midia_partes WHERE midia_id=?').bind(id), env.DB.prepare('DELETE FROM midias WHERE id=?').bind(id)]); return resposta({ ok: true }); },
+  'GET /api/envios': async (env) => resposta({ envios: (await env.DB.prepare('SELECT e.id,e.tipo,e.status,e.erro,e.autor,e.simulado,e.tentativas,e.criado_em,e.enviado_em,c.nome,c.telefone FROM envios e JOIN contatos c ON c.id=e.contato_id ORDER BY e.id DESC LIMIT 200').all()).results }),
+  'POST /api/envios/tentar': async (env, req) => { const { id } = await lerJson(req); await env.DB.prepare("UPDATE envios SET status='pendente', tentativas=0, criado_em=? WHERE id=? AND status='falha'").bind(agora(), id).run(); await processaEnvios(env); return resposta({ ok: true }); },
+  'GET /api/avisos': async (env) => resposta({ avisos: (await env.DB.prepare('SELECT * FROM avisos ORDER BY id DESC LIMIT 100').all()).results }),
+  'POST /api/avisos/lidos': async (env) => { await env.DB.prepare('UPDATE avisos SET lido=1 WHERE lido=0').run(); return resposta({ ok: true }); },
+  // modo teste: simula uma mensagem chegando, pelo mesmo caminho do webhook (inclusive evento repetido)
+  'POST /api/teste/mensagem': async (env, req, url, ctx) => {
+    const b = await lerJson(req), tel = soDigitos(b.telefone);
+    if (!telefoneOk(tel)) throw new Erro('Telefone de teste inválido.');
+    const ev = texto(b.evento_id, 64) || 'sim-' + aleatorio(8);
+    const novo = await env.DB.prepare('INSERT INTO eventos (id,recebido_em) VALUES (?,?) ON CONFLICT(id) DO NOTHING RETURNING id').bind('t:' + ev, agora()).first();
+    if (!novo) return resposta({ duplicado: true });
+    const r = await recebe(env, null, { telefone: tel, chat_id: tel + '@s.whatsapp.net', nome: texto(b.nome, 60), texto: texto(b.texto, 2000), ext_id: 'sim:' + ev, evento_id: 't:' + ev, origem: b.anuncio ? 'anuncio' : '', campanha: texto(b.campanha, 120), teste: true });
+    return resposta(r);
+  },
+};
+const pegaConexao = s => ({ status: s.status, numero: s.phone || s.number || s.owner || s.wid || '', qr_code: s.qr_code || null, pair_code: s.pair_code || null, motivo: s.reason || s.last_disconnect_reason || '' });
+
+/* ---------------- roteador ---------------- */
+export default {
+  async fetch(req, env, ctx) {
+    const url = new URL(req.url), rota = `${req.method} ${url.pathname}`;
+    try {
+      if (rota === 'POST /webhook/orkesio') return await webhook(env, req, ctx);
+      const mi = url.pathname.match(/^\/m\/([a-f0-9]{32})$/);
+      if (mi && req.method === 'GET') return await serveMidia(env, mi[1]);
+      if (url.pathname.startsWith('/api/')) {
+        if (req.method !== 'GET' && req.headers.get('Origin') !== url.origin) return erro('Origem não permitida.', 403);
+        if (rota === 'POST /api/entrar') return await entrar(env, req, url);
+        if (!(await sessao(env, req))) return erro('Entre de novo.', 401);
+        const fn = API[rota];
+        if (!fn) return erro('Não encontrado.', 404);
+        return await fn(env, req, url, ctx);
+      }
+      const r = await env.ASSETS.fetch(req);
+      const h = new Headers(r.headers);
+      for (const [k, v] of Object.entries(SEGURANCA)) h.set(k, v);
+      h.set('Cache-Control', 'no-store');
+      return new Response(r.body, { status: r.status, headers: h });
+    } catch (e) {
+      if (e instanceof Erro) return erro(e.message, e.status >= 400 && e.status < 600 ? e.status : 400);
+      console.error('erro interno', e?.message);       // nunca registra mensagens, telefones ou chaves
+      return erro('Algo deu errado. Tente de novo.', 500);
+    }
+  },
+  async scheduled(ev, env) {
+    await processaEnvios(env);
+    const min = new Date(ev.scheduledTime).getUTCMinutes(), hora = new Date(ev.scheduledTime).getUTCHours();
+    await env.DB.prepare("UPDATE envios SET status='falha', erro='ficou travado; confira no WhatsApp antes de reenviar' WHERE status='enviando' AND criado_em<?").bind(new Date(Date.now() - 15 * 6e4).toISOString()).run();
+    if (min % 10 === 0 && ork.configurada(env)) {
+      const c = await cfg(env);
+      const s = await ork.status(env).catch(() => null);
+      if (s && s.status !== c.conexao_status) {
+        await setCfg(env, 'conexao_status', s.status).run();
+        if (s.status === 'disconnected') await aviso(env, 'conexao', `WhatsApp desconectado (${s.reason || s.last_disconnect_reason || 'sem motivo'}). Reconecte em Conexão.`);
+      }
+    }
+    if (hora === 9 && min === 0) await env.DB.batch([
+      env.DB.prepare('DELETE FROM eventos WHERE recebido_em<?').bind(new Date(Date.now() - 7 * 864e5).toISOString()),
+      env.DB.prepare('DELETE FROM sessoes WHERE expira<?').bind(Date.now()),
+      env.DB.prepare('DELETE FROM tentativas WHERE expira<?').bind(Date.now()),
+    ]);
+  },
+};
