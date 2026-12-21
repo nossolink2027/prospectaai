@@ -83,7 +83,7 @@ async function abreConversa(id) {
   <div class="chat" id="chat">${d.mensagens.map(m => `<div class="msg ${m.direcao} ${m.autor === 'robo' ? 'robo' : ''}">${esc(m.texto)}
     <small>${m.autor === 'robo' ? '🤖 robô' + (m.regra ? ' · ' + esc(REGRA_NOME[m.regra] || m.regra) : '') : m.autor === 'humano' ? '🙋 você' : ''} ${hora(m.criado_em)}</small>
     ${m.autor === 'robo' && m.tipo === 'texto' ? `<button class="lnk cor" data-cor="${m.id}">Corrigir resposta</button>` : ''}</div>`).join('') || '<p class="sub">Sem mensagens ainda.</p>'}
-    ${d.pendentes.map(e => `<p class="sub">Envio de ${esc(e.tipo)}: <span class="st ${e.status}">${esc(e.status)}</span> ${esc(e.erro)}</p>`).join('')}</div>
+    ${d.pendentes.map(e => `<p class="sub">${e.status === 'pendente' && e.enviar_em && Date.parse(e.enviar_em) > Date.now() ? `⏳ Robô vai responder (${esc(e.tipo)}) às ${new Date(e.enviar_em).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}` : `Envio de ${esc(e.tipo)}: <span class="st ${e.status}">${esc(e.status)}</span> ${esc(e.erro)}`}</p>`).join('')}</div>
   ${c.optout ? '' : `<form class="enviar" data-env><input name="t" placeholder="Escreva sua mensagem" autocomplete="off"><button class="bt">Enviar</button></form>
   <div class="midiabts"><button class="bt sec" data-mid="video">🎬 Vídeo</button><button class="bt sec" data-mid="voz">🎙️ Seu áudio</button><button class="bt sec" data-mid="apresentacao">📄 Apresentação</button></div>`}</div>`;
   const ch = $('#chat'); ch.scrollTop = ch.scrollHeight;
@@ -142,7 +142,7 @@ $('#btSimMsg').onclick = () => modal(`<h2>Simular mensagem recebida</h2><p class
   <label class="ck"><input type="checkbox" name="an" checked> Veio de anúncio</label><label>Campanha</label><input name="camp" value="Teste - nail designers">
   <label>Id do evento (repita para testar evento duplicado)</label><input name="ev" placeholder="opcional">`, async f => {
   const r = await api('/api/teste/mensagem', { telefone: f.tel.value, nome: f.nome.value, texto: f.txt.value, anuncio: f.an.checked, campanha: f.camp.value, evento_id: f.ev.value });
-  toast(r.duplicado ? 'Evento repetido: ignorado, nada duplicou ✅' : 'Robô: ' + (REGRA_NOME[r.regra] || r.regra)); carregaContatos();
+  toast(r.duplicado ? 'Evento repetido: ignorado, nada duplicou ✅' : 'Robô: ' + (REGRA_NOME[r.regra] || r.regra) + ' (responde após a espera configurada)'); carregaContatos();
 }, 'Simular');
 $('#btAvisos').onclick = async () => {
   const d = await api('/api/avisos');
@@ -156,7 +156,7 @@ const CAMPOS = [
   ['planos', 'Planos e preços — uma linha por plano: Nome | Preço | O que inclui'], ['condicoes', 'Prazos e condições (teste grátis, fidelidade, formas de pagamento...)'],
   ['recursos', 'Recursos incluídos'], ['opcionais', 'Recursos opcionais'], ['links', 'Links autorizados (demonstração, página de vendas)'],
   ['revisar', 'A REVISAR — itens que a atendente NÃO pode oferecer ainda'],
-  ['saudacao', 'Primeira mensagem — use {, nome} para incluir o nome quando souber'], ['intro_video', 'Texto antes do vídeo', 'input'],
+  ['saudacao', 'Primeira mensagem — escreva de 4 a 5 versões, UMA POR LINHA (o robô sorteia). Use {, nome} para incluir o nome'], ['intro_video', 'Texto antes do vídeo — várias versões, uma por linha'],
   ['tom', 'Tom de voz'], ['exemplos', 'Exemplos de boas respostas'], ['faq', 'Perguntas frequentes (P: ... R: ...)'],
   ['objecoes', 'Objeções e como responder'], ['humano', 'Assuntos que vão direto para você (separe por vírgula)'], ['regras', 'Regras aprovadas (vêm do "Corrigir resposta")'],
 ];
@@ -262,6 +262,9 @@ async function carregaAjustes() {
     <label>Modelo da IA (Cloudflare)</label><input name="modelo" value="${esc(d.modelo_ia)}">
     <label>Limite de chamadas de IA por mês</label><input name="lim" type="number" min="0" value="${d.limite_ia_mes}">
     <label>Máximo de conversas que você inicia por dia (protege o número)</label><input name="novos" type="number" min="0" max="50" value="${d.max_novos_dia}">
+    <label>Espera antes de responder: mínimo (segundos)</label><input name="emin" type="number" min="0" max="1800" value="${d.espera_min}">
+    <label>Espera antes de responder: máximo (segundos)</label><input name="emax" type="number" min="0" max="1800" value="${d.espera_max}">
+    <p class="sub">O robô sorteia um tempo entre os dois (ex.: 60 e 300 = de 1 a 5 minutos). Se a pessoa mandar outra mensagem nesse meio-tempo, ele responde tudo junto. Coloque 0 e 0 para testar rápido.</p>
     <label>Número para te avisar quando pedirem humano (opcional)</label><input name="aviso" value="${esc(d.numero_aviso)}" placeholder="5531999998888">
     <button class="bt" style="margin-top:12px">Salvar</button>`;
   $('#uso').innerHTML = `<table><tr><td>Chamadas à IA</td><td><b>${u.chamadas}</b> de ${d.limite_ia_mes}</td></tr><tr><td>Respostas da IA enviadas</td><td>${u.respostas_ia}</td></tr>
@@ -274,7 +277,7 @@ async function carregaAjustes() {
 }
 $('#fCfg').onsubmit = async e => {
   e.preventDefault(); const f = e.target;
-  try { await api('/api/config', { modo: f.modo.value, ia_ligada: f.ia.checked, modelo_ia: f.modelo.value, limite_ia_mes: f.lim.value, max_novos_dia: f.novos.value, numero_aviso: f.aviso.value }); toast('Salvo'); inicia(); carregaAjustes(); } catch (x) { toast(x.message); }
+  try { await api('/api/config', { modo: f.modo.value, ia_ligada: f.ia.checked, modelo_ia: f.modelo.value, limite_ia_mes: f.lim.value, max_novos_dia: f.novos.value, numero_aviso: f.aviso.value, espera_min: f.emin.value, espera_max: f.emax.value }); toast('Salvo'); inicia(); carregaAjustes(); } catch (x) { toast(x.message); }
 };
 $('#envios').onclick = async e => { const id = e.target.dataset.tenta; if (id && confirm('Reenviar? Confira antes no WhatsApp se não chegou.')) { await api('/api/envios/tentar', { id: +id }); carregaAjustes(); } };
 

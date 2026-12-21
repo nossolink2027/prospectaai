@@ -1,6 +1,6 @@
 // Prospecta — robô de atendimento e CRM pelo WhatsApp (Cloudflare Worker + D1 + Workers AI + Orkesio)
 import { SEGURANCA, Erro, resposta, erro, lerJson, agora, mesAtual, hoje, aleatorio, sha256, igual, texto, soDigitos, telefoneOk, assinaturaOk } from './util.js';
-import { decide, pedidoIA, confereIA, separaNome, TREINO_PADRAO, FRASE_HUMANO } from './motor.js';
+import { decide, pedidoIA, confereIA, separaNome, escolhe, TREINO_PADRAO, FRASES_HUMANO } from './motor.js';
 import * as ork from './orkesio.js';
 import { ESQUEMA } from './esquema.js';
 
@@ -9,11 +9,13 @@ async function garanteEsquema(env) {
   if (esquemaOk) return;
   const t = await env.DB.prepare("SELECT COUNT(*) n FROM sqlite_master WHERE type='table' AND name='avisos'").first();
   if (!t.n) await env.DB.batch(ESQUEMA.map(q => env.DB.prepare(q)));
+  const cols = (await env.DB.prepare('PRAGMA table_info(envios)').all()).results;
+  if (!cols.some(c => c.name === 'enviar_em')) { try { await env.DB.prepare('ALTER TABLE envios ADD COLUMN enviar_em TEXT').run(); } catch (e) { if (!/duplicate/i.test(e.message)) throw e; } }
   esquemaOk = true;
 }
 
 const ETAPAS = ['novo', 'conversa', 'demo', 'negociacao', 'fechou', 'perdido'];
-const CFG_PADRAO = { modo: 'teste', ia_ligada: '1', modelo_ia: '@cf/meta/llama-3.3-70b-instruct-fp8-fast', limite_ia_mes: '1500', max_novos_dia: '15', numero_aviso: '' };
+const CFG_PADRAO = { modo: 'teste', ia_ligada: '1', modelo_ia: '@cf/meta/llama-3.3-70b-instruct-fp8-fast', limite_ia_mes: '1500', max_novos_dia: '15', numero_aviso: '', espera_min: '60', espera_max: '300' };
 
 /* ---------------- configuração ---------------- */
 async function cfg(env) {
@@ -75,7 +77,7 @@ async function chamaIA(env, c, t, contato, hist, msg) {
   const conta = (campos) => env.DB.prepare(`INSERT INTO uso_ia (mes,chamadas,tokens_in,tokens_out,falhas) VALUES (?,1,?,?,?) ON CONFLICT(mes) DO UPDATE SET chamadas=chamadas+1, tokens_in=tokens_in+excluded.tokens_in, tokens_out=tokens_out+excluded.tokens_out, falhas=falhas+excluded.falhas`).bind(mes, campos.i || 0, campos.o || 0, campos.f || 0).run();
   try {
     const pedido = {
-      messages: pedidoIA(t, contato, hist, msg), max_tokens: 300, temperature: 0.4,
+      messages: pedidoIA(t, contato, hist, msg), max_tokens: 300, temperature: 0.7,
       response_format: { type: 'json_schema', json_schema: { type: 'object', properties: { resposta: { type: 'string' }, chamar_humano: { type: 'boolean' } }, required: ['resposta', 'chamar_humano'] } },
     };
     const r = await Promise.race([env.AI.run(c.modelo_ia, pedido), new Promise((_, n) => setTimeout(() => n(new Error('tempo esgotado')), 15000))]);
@@ -94,7 +96,7 @@ async function pensa(env, c, t, contato, hist, msg) {
   if (d.usarIA) {
     const ia = await chamaIA(env, c, t, contato, hist, msg);
     if (ia.ok) return { ...d, regra: 'ia', acoes: [{ tipo: 'texto', texto: ia.resposta }] };
-    return { ...d, regra: 'humano', motivo: ia.motivo, pausar: true, humano: true, acoes: [{ tipo: 'texto', texto: FRASE_HUMANO }] };
+    return { ...d, regra: 'humano', motivo: ia.motivo, pausar: true, humano: true, acoes: [{ tipo: 'texto', texto: escolhe(FRASES_HUMANO) }] };
   }
   return d;
 }
@@ -131,12 +133,18 @@ async function recebe(env, ctx, m) {
   if (upd.length) await env.DB.prepare(`UPDATE contatos SET ${upd.join(',')} WHERE id=?`).bind(contato.id).run();
   if (d.humano) await aviso(env, 'humano', `${contato.nome || contato.empresa || contato.telefone} precisa de você${d.motivo ? ` (${d.motivo})` : ''}: "${m.texto.slice(0, 80)}"`, contato.id);
 
+  // espera aleatória antes de responder (parece gente, não robô); várias mensagens saem com intervalo entre elas
   const base = m.evento_id || m.ext_id || aleatorio(8);
-  const stmts = d.acoes.map((a, i) => env.DB.prepare('INSERT INTO envios (contato_id,tipo,conteudo,autor,chave,criado_em) VALUES (?,?,?,?,?,?) ON CONFLICT(chave) DO NOTHING')
-    .bind(contato.id, a.tipo, JSON.stringify({ ...a, regra: d.regra, final: d.optout || d.pausar }), 'robo', `${base}:${i}`, agora()));
-  if (stmts.length) await env.DB.batch(stmts);
-  const p = processaEnvios(env, contato.id);
-  ctx?.waitUntil ? ctx.waitUntil(p) : await p;
+  const min = Math.max(0, +c.espera_min || 0), max = Math.max(min, +c.espera_max || 0);
+  let quando = Date.now() + (min + Math.random() * (max - min)) * 1000;
+  const stmts = [env.DB.prepare("UPDATE envios SET status='cancelado', erro='cliente mandou outra mensagem antes; respondido junto' WHERE contato_id=? AND autor='robo' AND status='pendente'").bind(contato.id)];
+  d.acoes.forEach((a, i) => {
+    if (i && max) quando += (8 + Math.random() * 17) * 1000;
+    stmts.push(env.DB.prepare('INSERT INTO envios (contato_id,tipo,conteudo,autor,chave,criado_em,enviar_em) VALUES (?,?,?,?,?,?,?) ON CONFLICT(chave) DO NOTHING')
+      .bind(contato.id, a.tipo, JSON.stringify({ ...a, regra: d.regra, final: d.optout || d.pausar }), 'robo', `${base}:${i}`, agora(), new Date(quando).toISOString()));
+  });
+  await env.DB.batch(stmts);
+  if (max === 0) { const p = processaEnvios(env, contato.id); ctx?.waitUntil ? ctx.waitUntil(p) : await p; }
   if (d.humano && c.numero_aviso && modoReal(env, c)) ctx?.waitUntil?.(ork.envia(env, c.numero_aviso, { tipo: 'texto', texto: `🔔 Prospecta: ${contato.nome || contato.telefone} pediu atendimento humano.` }, `aviso:${base}`).catch(() => {}));
   return { regra: d.regra, acoes: d.acoes.length };
 }
@@ -144,7 +152,7 @@ async function recebe(env, ctx, m) {
 /* ---------------- envios (fila sem duplicar) ---------------- */
 async function processaEnvios(env, contatoId = null) {
   const c = await cfg(env), real = modoReal(env, c);
-  const { results } = await env.DB.prepare(`SELECT * FROM envios WHERE status='pendente' AND tentativas<5 ${contatoId ? 'AND contato_id=?' : ''} ORDER BY id LIMIT 25`).bind(...(contatoId ? [contatoId] : [])).all();
+  const { results } = await env.DB.prepare(`SELECT * FROM envios WHERE status='pendente' AND tentativas<5 AND (enviar_em IS NULL OR enviar_em<=?) ${contatoId ? 'AND contato_id=?' : ''} ORDER BY id LIMIT 25`).bind(agora(), ...(contatoId ? [contatoId] : [])).all();
   for (const e of results) {
     const pego = await env.DB.prepare("UPDATE envios SET status='enviando' WHERE id=? AND status='pendente' RETURNING id").bind(e.id).first();
     if (!pego) continue;                                    // outro processo já pegou
@@ -154,7 +162,7 @@ async function processaEnvios(env, contatoId = null) {
     const it = JSON.parse(e.conteudo);
     if (!k) { await fim('cancelado', { erro: 'contato apagado' }); continue; }
     if (e.autor === 'robo' && !it.final && (k.optout || !k.bot_ativo)) { await fim('cancelado', { erro: 'robô pausado ou contato saiu' }); continue; }
-    if (e.autor === 'robo' && Date.now() - Date.parse(e.criado_em) > 30 * 6e4) { await fim('cancelado', { erro: 'resposta perdeu o sentido (mais de 30 min)' }); continue; }
+    if (e.autor === 'robo' && Date.now() - Date.parse(e.enviar_em || e.criado_em) > 30 * 6e4) { await fim('cancelado', { erro: 'resposta perdeu o sentido (mais de 30 min)' }); continue; }
     if (e.tipo !== 'texto') {
       const md = await env.DB.prepare('SELECT id,tipo,nome FROM midias WHERE papel=? ORDER BY criada_em DESC LIMIT 1').bind(e.tipo).first();
       if (!md) { await fim('falha', { erro: `nenhum arquivo de ${e.tipo} cadastrado` }); await aviso(env, 'midia', `Cadastre o arquivo de ${e.tipo} em Mídias: o robô tentou enviar e não tinha.`, k.id); continue; }
@@ -281,7 +289,7 @@ const API = {
     const k = await env.DB.prepare('SELECT * FROM contatos WHERE id=?').bind(id).first();
     if (!k) throw new Erro('Contato não encontrado.', 404);
     const { results } = await env.DB.prepare('SELECT id,direcao,autor,tipo,texto,regra,criado_em FROM mensagens WHERE contato_id=? ORDER BY id DESC LIMIT 200').bind(id).all();
-    const env2 = await env.DB.prepare("SELECT id,tipo,status,erro,simulado,criado_em FROM envios WHERE contato_id=? AND status IN ('pendente','enviando','falha') ORDER BY id DESC LIMIT 20").bind(id).all();
+    const env2 = await env.DB.prepare("SELECT id,tipo,status,erro,simulado,criado_em,enviar_em FROM envios WHERE contato_id=? AND status IN ('pendente','enviando','falha') ORDER BY id DESC LIMIT 20").bind(id).all();
     await env.DB.prepare('UPDATE contatos SET nao_lidas=0 WHERE id=?').bind(id).run();
     return resposta({ contato: k, mensagens: results.reverse(), pendentes: env2.results });
   },
@@ -375,7 +383,7 @@ const API = {
     const u = await env.DB.prepare('SELECT * FROM uso_ia WHERE mes=?').bind(mes).first();
     const ia = await env.DB.prepare("SELECT COUNT(*) n FROM mensagens WHERE regra='ia' AND criado_em>=?").bind(mes + '-01').first();
     return resposta({
-      modo: c.modo, ia_ligada: c.ia_ligada === '1', modelo_ia: c.modelo_ia, limite_ia_mes: +c.limite_ia_mes, max_novos_dia: +c.max_novos_dia, numero_aviso: c.numero_aviso,
+      modo: c.modo, ia_ligada: c.ia_ligada === '1', modelo_ia: c.modelo_ia, limite_ia_mes: +c.limite_ia_mes, max_novos_dia: +c.max_novos_dia, numero_aviso: c.numero_aviso, espera_min: +c.espera_min, espera_max: +c.espera_max,
       uso: { mes, chamadas: u?.chamadas || 0, tokens_entrada: u?.tokens_in || 0, tokens_saida: u?.tokens_out || 0, falhas: u?.falhas || 0, respostas_ia: ia.n },
       segredos: { orkesio: ork.configurada(env), webhook: !!env.ORKESIO_WEBHOOK_SECRET, ia: !!env.AI },
     });
@@ -387,6 +395,7 @@ const API = {
     if (b.modelo_ia) { if (!/^@cf\/[\w.\/-]+$/.test(b.modelo_ia)) throw new Erro('Nome de modelo inválido.'); stmts.push(setCfg(env, 'modelo_ia', b.modelo_ia)); }
     if (b.limite_ia_mes !== undefined) stmts.push(setCfg(env, 'limite_ia_mes', Math.max(0, Math.min(100000, parseInt(b.limite_ia_mes, 10) || 0))));
     if (b.max_novos_dia !== undefined) stmts.push(setCfg(env, 'max_novos_dia', Math.max(0, Math.min(50, parseInt(b.max_novos_dia, 10) || 0))));
+    for (const k of ['espera_min', 'espera_max']) if (b[k] !== undefined) stmts.push(setCfg(env, k, Math.max(0, Math.min(1800, parseInt(b[k], 10) || 0))));
     if (b.numero_aviso !== undefined) { const n = soDigitos(b.numero_aviso); if (n && !telefoneOk(n)) throw new Erro('Número de aviso inválido.'); stmts.push(setCfg(env, 'numero_aviso', n)); }
     if (stmts.length) await env.DB.batch(stmts);
     return resposta({ ok: true });
@@ -405,7 +414,7 @@ const API = {
   'GET /api/midias': async (env) => resposta({ midias: (await env.DB.prepare('SELECT id,papel,nome,tipo,bytes,criada_em FROM midias ORDER BY criada_em DESC').all()).results }),
   'POST /api/midia': enviaMidia,
   'POST /api/midia/apagar': async (env, req) => { const { id } = await lerJson(req); await env.DB.batch([env.DB.prepare('DELETE FROM midia_partes WHERE midia_id=?').bind(id), env.DB.prepare('DELETE FROM midias WHERE id=?').bind(id)]); return resposta({ ok: true }); },
-  'GET /api/envios': async (env) => resposta({ envios: (await env.DB.prepare('SELECT e.id,e.tipo,e.status,e.erro,e.autor,e.simulado,e.tentativas,e.criado_em,e.enviado_em,c.nome,c.telefone FROM envios e JOIN contatos c ON c.id=e.contato_id ORDER BY e.id DESC LIMIT 200').all()).results }),
+  'GET /api/envios': async (env) => resposta({ envios: (await env.DB.prepare('SELECT e.id,e.tipo,e.status,e.erro,e.autor,e.simulado,e.tentativas,e.criado_em,e.enviar_em,e.enviado_em,c.nome,c.telefone FROM envios e JOIN contatos c ON c.id=e.contato_id ORDER BY e.id DESC LIMIT 200').all()).results }),
   'POST /api/envios/tentar': async (env, req) => { const { id } = await lerJson(req); await env.DB.prepare("UPDATE envios SET status='pendente', tentativas=0, criado_em=? WHERE id=? AND status='falha'").bind(agora(), id).run(); await processaEnvios(env); return resposta({ ok: true }); },
   'GET /api/avisos': async (env) => resposta({ avisos: (await env.DB.prepare('SELECT * FROM avisos ORDER BY id DESC LIMIT 100').all()).results }),
   'POST /api/avisos/lidos': async (env) => { await env.DB.prepare('UPDATE avisos SET lido=1 WHERE lido=0').run(); return resposta({ ok: true }); },

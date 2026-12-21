@@ -29,7 +29,9 @@ export const desconectar = env => chama(env, 'POST', '/inbox/disconnect');
 export function envia(env, para, item, chave) {
   const tipo = { texto: 'text', video: 'video', voz: 'voice', apresentacao: 'document' }[item.tipo];
   if (!tipo) throw new Erro('Tipo de envio inválido.');
-  const digitando = item.tipo === 'texto' ? Math.min(6000, 1200 + (item.texto || '').length * 35) : item.tipo === 'voz' ? 3000 : 1500;
+  // "digitando..." proporcional ao tamanho do texto; "gravando..." antes do áudio (com variação para não ficar sempre igual)
+  const varia = (a, b) => Math.round(a + Math.random() * (b - a));
+  const digitando = item.tipo === 'texto' ? Math.min(12000, varia(1500, 3000) + (item.texto || '').length * varia(40, 70)) : item.tipo === 'voz' ? varia(6000, 12000) : varia(1500, 3000);
   const corpo = {
     to: para, type: tipo,
     ...(item.tipo === 'texto' ? { text: item.texto } : { url: item.url, ...(item.texto ? { text: item.texto } : {}) }),

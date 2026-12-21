@@ -4,8 +4,8 @@ import { decide, separaNome, comNome, confereIA, pedidoIA, TREINO_PADRAO as T } 
 import { assinaturaOk } from '../src/util.js';
 let ok = 0; const t = (n, f) => { f(); ok++; console.log('✓', n); };
 const ana = { nome: 'Ana', empresa: '' };
-t('anúncio: saudação com nome', () => { const d = decide('Olá! Vi o anúncio e quero saber mais', ana, [], T); assert.equal(d.regra, 'saudacao'); assert.match(d.acoes[0].texto, /^Oi, Ana!/); });
-t('sem nome não inventa nome', () => { const d = decide('oi', { nome: '', empresa: '' }, [], T); assert.match(d.acoes[0].texto, /^Oi! /); });
+t('anúncio: saudação com nome', () => { const d = decide('Olá! Vi o anúncio e quero saber mais', ana, [], T); assert.equal(d.regra, 'saudacao'); assert.match(d.acoes[0].texto, /^(Oi|Olá), Ana[!,]/); });
+t('sem nome não inventa nome', () => { const d = decide('oi', { nome: '', empresa: '' }, [], T); assert.match(d.acoes[0].texto, /^(Oi|Olá)[!,] /); });
 t('nome de estúdio vira empresa', () => { assert.deepEqual(separaNome('Studio Bella Nails'), { nome: '', empresa: 'Studio Bella Nails' }); assert.equal(separaNome('ana paula ✨').nome, 'Ana'); });
 t('pediu vídeo', () => { const d = decide('tem um vídeo mostrando?', ana, [], T); assert.equal(d.regra, 'video'); assert.equal(d.acoes[1].tipo, 'video'); });
 t('preço vem da tabela', () => { const d = decide('quanto custa?', ana, [], T); assert.equal(d.regra, 'preco'); assert.match(d.acoes[0].texto, /R\$ 19,90/); });
@@ -25,4 +25,5 @@ const ts = Math.floor(Date.now() / 1000), h = (s, tt = ts) => new Headers({ 'web
 assert.equal(await assinaturaOk(seg, h(await assina('msg_1', ts, '{"a":1}')), '{"a":1}'), true); ok++; console.log('✓ webhook: assinatura válida');
 assert.equal(await assinaturaOk(seg, h(await assina('msg_1', ts, '{"a":1}')), '{"a":2}'), false); ok++; console.log('✓ webhook: corpo alterado é recusado');
 assert.equal(await assinaturaOk(seg, h(await assina('msg_1', ts - 600, '{"a":1}'), ts - 600), '{"a":1}'), false); ok++; console.log('✓ webhook: evento velho (replay) é recusado');
+{ const v = new Set(); for (let i = 0; i < 60; i++) v.add(decide('oi', ana, [], T).acoes[0].texto); assert.ok(v.size >= 3); ok++; console.log('✓ primeira mensagem varia entre versões'); }
 console.log(`\n${ok} testes ok`);

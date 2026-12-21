@@ -12,8 +12,8 @@ export const TREINO_PADRAO = {
   opcionais: '',
   revisar: 'Preços e o que cada plano inclui: CONFERIR antes de publicar.',
   links: '',
-  saudacao: 'Oi{, nome}! Tudo bem? Aqui é a assistente do Samuel 😊 Você já usa algum link na bio ou agenda online hoje?',
-  intro_video: 'Vou te mandar um vídeo rapidinho mostrando como funciona 👇',
+  saudacao: 'Oi{, nome}! Tudo bem? Aqui é a assistente do Samuel 😊 Você já usa algum link na bio ou agenda online hoje?\nOlá{, nome}! Que bom que você chamou. Sou a assistente do Samuel. Hoje suas clientes agendam com você como?\nOi{, nome}, tudo certo? Aqui é a assistente do Samuel 🙂 Me conta: você já tem um link na bio do Instagram?\nOi{, nome}! Seja bem-vinda 😊 Sou a assistente do Samuel. Você trabalha com qual serviço?',
+  intro_video: 'Vou te mandar um vídeo rapidinho mostrando como funciona 👇\nOlha esse vídeo curtinho, mostra direitinho como fica:\nTe mando um vídeo pra você ver na prática 👇\nDá uma olhada nesse vídeo, é rapidinho:',
   tom: 'Brasileiro, natural e direto. Mensagens curtas, uma pergunta por vez. Emoji só quando combinar.',
   emojis: true,
   exemplos: '',
@@ -35,6 +35,8 @@ export function separaNome(bruto) {
   return { nome: p[0].toUpperCase() + p.slice(1).toLowerCase(), empresa: '' };
 }
 // "Oi{, nome}!" -> "Oi, Ana!" ou "Oi!"; também usa a empresa quando não há nome
+// Várias versões, uma por linha: o robô escolhe uma diferente a cada vez.
+export const escolhe = (t, rnd = Math.random) => { const v = String(t || '').split('\n').map(x => x.trim()).filter(Boolean); return v.length ? v[Math.floor(rnd() * v.length)] : ''; };
 export const comNome = (t, c) => t.replace(/\{,\s*nome\}/g, c.nome ? `, ${c.nome}` : (c.empresa && c.empresa.length <= 30 ? `, pessoal do ${c.empresa}` : '')).replace(/\{nome\}/g, c.nome || '');
 
 export function planos(treino) {
@@ -45,7 +47,9 @@ export function textoPreco(treino) {
   const ps = planos(treino);
   if (!ps.length) return null;
   const linhas = ps.map(p => `• *${p.nome}*${p.preco ? ` — ${p.preco}` : ''}${p.detalhes ? `: ${p.detalhes}` : ''}`);
-  return `Hoje os planos são:\n${linhas.join('\n')}${treino.condicoes ? `\n\n${treino.condicoes}` : ''}\n\nQuer que eu te mostre como fica na prática?`;
+  const abre = escolhe('Hoje os planos são:\nTemos estes planos:\nOs planos ficam assim:');
+  const fecha = escolhe('Quer que eu te mostre como fica na prática?\nQuer ver um exemplo funcionando?\nQual deles combina mais com você?\nPosso te mandar um vídeo mostrando?');
+  return `${abre}\n${linhas.join('\n')}${treino.condicoes ? `\n\n${treino.condicoes}` : ''}\n\n${fecha}`;
 }
 
 const OPTOUT = /^(sair|parar|pare|stop|cancelar|descadastrar|remover|nao quero|nao tenho interesse|sem interesse|nao me mande mais|nao mande mais|para de mandar|me tira da lista)[\s!.]*$/;
@@ -67,10 +71,10 @@ export function decide(msg, contato, historico, treino) {
 
   const gatilhos = String(treino.humano || '').split(/[,\n]/).map(sem).filter(g => g.length > 2);
   if (HUMANO.test(t) || gatilhos.some(g => t.includes(g)))
-    return r('humano', [{ tipo: 'texto', texto: 'Claro! Já chamei o Samuel, ele te responde por aqui em breve 😊' }], { pausar: true, humano: true });
+    return r('humano', [{ tipo: 'texto', texto: escolhe('Claro! Já chamei o Samuel, ele te responde por aqui em breve 😊\nCombinado, vou chamar o Samuel pra falar com você 🙂\nPode deixar! O Samuel já vai te responder por aqui.') }], { pausar: true, humano: true });
 
   if (VIDEO.test(t))
-    return r('video', [{ tipo: 'texto', texto: treino.intro_video || TREINO_PADRAO.intro_video }, { tipo: 'video' }]);
+    return r('video', [{ tipo: 'texto', texto: escolhe(treino.intro_video || TREINO_PADRAO.intro_video) }, { tipo: 'video' }]);
 
   if (PRECO.test(t)) {
     const p = textoPreco(treino);
@@ -80,7 +84,7 @@ export function decide(msg, contato, historico, treino) {
   const jaRespondeu = historico.some(m => m.direcao === 'out');
   const primeiroContato = SAUDACAO.test(t) || t.length <= 3 || (SAUDACAO_PARTE.test(t) && t.split(' ').length <= 12 && !t.includes('?'));
   if (!jaRespondeu && primeiroContato) {
-    const acoes = [{ tipo: 'texto', texto: comNome(treino.saudacao || TREINO_PADRAO.saudacao, contato) }];
+    const acoes = [{ tipo: 'texto', texto: comNome(escolhe(treino.saudacao || TREINO_PADRAO.saudacao), contato) }];
     if (treino.audio_na_saudacao) acoes.push({ tipo: 'voz' });
     return r('saudacao', acoes);
   }
@@ -95,7 +99,8 @@ export function pedidoIA(treino, contato, historico, msg) {
     `Você é "${treino.atendente || 'Assistente do Samuel'}", atendente de vendas pelo WhatsApp. Pode se apresentar como assistente do Samuel.`,
     `Tom: ${treino.tom || TREINO_PADRAO.tom}${treino.emojis ? ' Pode usar 1 emoji quando combinar.' : ' Não use emojis.'}`,
     'Regras obrigatórias:',
-    '- Responda em português do Brasil, no máximo 3 frases curtas, e faça no máximo UMA pergunta.',
+    '- Responda em português do Brasil e faça no máximo UMA pergunta. Varie o tamanho como uma pessoa faria: às vezes uma frase só, às vezes duas ou três curtas. Não repita frases que você já usou nesta conversa.',
+    '- Se perguntarem se você é robô, IA ou pessoa, seja sincera: você é a assistente virtual do Samuel e ele pode assumir a conversa se a pessoa quiser.',
     '- Use SOMENTE as informações abaixo. Nunca invente preço, prazo, desconto, funcionalidade ou integração.',
     '- Itens em "A REVISAR" não podem ser oferecidos nem prometidos.',
     '- Não diga que analisou perfil, site ou Instagram da pessoa.',
@@ -135,4 +140,4 @@ export function confereIA(saida, treino) {
   return { ok: true, resposta };
 }
 
-export const FRASE_HUMANO = 'Boa pergunta! Vou pedir pro Samuel te responder certinho, tá? Ele já te chama por aqui 😊';
+export const FRASES_HUMANO = 'Boa pergunta! Vou pedir pro Samuel te responder certinho, tá? Ele já te chama por aqui 😊\nEssa eu prefiro que o Samuel te responda, pra não te passar nada errado. Ele já te chama!\nVou confirmar com o Samuel e ele te responde por aqui, combinado? 🙂';

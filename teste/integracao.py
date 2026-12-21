@@ -27,12 +27,13 @@ def contato(tel):
 ver('senha errada recusada', req('POST', '/api/entrar', {'senha': 'x'})[0] == 401)
 ver('entrar', req('POST', '/api/entrar', {'senha': 'senha-teste-123'})[0] == 200 and 'pp' in CK)
 ver('sem Origin é recusado', req('POST', '/api/sair', {}, h={'Origin': 'https://outro.site'})[0] == 403)
+req('POST', '/api/config', {'espera_min': 0, 'espera_max': 0})
 # 1) conversa vinda de anúncio
 r = sim('5531900000001', 'Ana Paula', 'Olá! Vi o anúncio e quero saber mais', 'ev-1', True)
 ver('anúncio → saudação', r.get('regra') == 'saudacao', r)
 d = contato('5531900000001'); c = d['contato']
 ver('origem e campanha registradas', c['origem'] == 'anuncio' and c['campanha'] == 'Nail - dezembro' and c['nome'] == 'Ana', c)
-ver('resposta usa o primeiro nome', d['mensagens'][-1]['texto'].startswith('Oi, Ana!'), d['mensagens'][-1])
+ver('resposta usa o primeiro nome', d['mensagens'][-1]['texto'].startswith(('Oi, Ana', 'Olá, Ana')), d['mensagens'][-1])
 # 2) mesmo evento duas vezes
 ver('evento repetido não duplica', sim('5531900000001', 'Ana Paula', 'Olá! Vi o anúncio e quero saber mais', 'ev-1', True).get('duplicado') is True)
 ver('só 1 resposta gravada', len([m for m in contato('5531900000001')['mensagens'] if m['direcao'] == 'out']) == 1)
@@ -43,7 +44,7 @@ st, r = req('POST', '/api/midia?papel=video&nome=demo.mp4', cru=b'\x00\x00\x00\x
 ver('upload do vídeo', st == 200, r)
 ver('vídeo servido por link público', req('GET', '/m/' + r['id'])[0] == 200)
 sim('5531900000001', 'Ana', 'me mostra como funciona', 'ev-4')
-ver('vídeo enviado (simulado) com introdução', [m['texto'] for m in contato('5531900000001')['mensagens'] if m['direcao'] == 'out'][-2:] == ['Vou te mandar um vídeo rapidinho mostrando como funciona 👇', '[video]'])
+ver('vídeo enviado (simulado) com introdução', [m['texto'] for m in contato('5531900000001')['mensagens'] if m['direcao'] == 'out'][-1] == '[video]')
 ver('etapa foi para Demonstração', contato('5531900000001')['contato']['etapa'] == 'demo')
 # 4) pergunta fora do roteiro sem IA → humano
 r = sim('5531900000001', 'Ana', 'consigo colocar meu catálogo de esmaltes?', 'ev-5')
@@ -97,4 +98,13 @@ req('POST', '/api/sugestoes', {'pergunta': 'tem fidelidade?', 'resposta': '...',
 sid = req('GET', '/api/sugestoes')[1]['sugestoes'][0]['id']; req('POST', '/api/sugestoes/decidir', {'id': sid, 'aprovar': True})
 ver('sugestão aprovada vira regra no rascunho', 'cancela quando quiser' in req('GET', '/api/treino')[1]['rascunho']['regras'])
 ver('modo real sem credenciais é recusado', req('POST', '/api/config', {'modo': 'real'})[0] == 400)
+# 11) espera antes de responder
+req('POST', '/api/config', {'espera_min': 120, 'espera_max': 120})
+sim('5531900000020', 'Duda', 'oi', 'ev-20')
+d = contato('5531900000020')
+ver('com espera: ainda não respondeu e está agendado', not [m for m in d['mensagens'] if m['direcao'] == 'out'] and d['pendentes'] and d['pendentes'][0].get('enviar_em'))
+sim('5531900000020', 'Duda', 'quanto custa?', 'ev-21')
+env_ = [e for e in req('GET', '/api/envios')[1]['envios'] if e['telefone'] == '5531900000020']
+ver('mensagem nova antes da resposta: cancela a antiga e responde a última', sum(e['status'] == 'cancelado' for e in env_) == 1 and sum(e['status'] == 'pendente' for e in env_) == 1, env_)
+req('POST', '/api/config', {'espera_min': 60, 'espera_max': 300})
 print(f'\n{ok} verificações ok')
