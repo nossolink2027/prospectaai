@@ -1,6 +1,6 @@
 // Testes do motor (sem rede): node teste/motor.test.mjs
 import assert from 'node:assert/strict';
-import { decide, separaNome, comNome, confereIA, pedidoIA, TREINO_PADRAO as T } from '../src/motor.js';
+import { decide, separaNome, comNome, confereIA, pedidoIA, trechos, TREINO_PADRAO as T } from '../src/motor.js';
 import { assinaturaOk } from '../src/util.js';
 let ok = 0; const t = (n, f) => { f(); ok++; console.log('✓', n); };
 const ana = { nome: 'Ana', empresa: '' };
@@ -32,4 +32,7 @@ t('regra desligada é ignorada', () => { const T2 = { ...T, fluxo: [{ nome: 'X',
 t('IA no roteiro pode só avançar', () => { const r = confereIA({ resposta: '', avancar: true, chamar_humano: false }, T); assert.ok(r.ok && r.avancar); });
 t('pedido do roteiro diz o próximo passo', () => { const m = pedidoIA(T, ana, [], 'oi', { passos: T.fluxos[0].passos, passo: 1 }); assert.match(m[0].content, /Próximo passo: "Mostrar o produto"/); });
 t('{planos} vira a tabela', () => { assert.match(comNome('Planos:\n{planos}', ana, T), /Básico\* — R\$ 19,90/); });
+t('acha o trecho certo do material', () => { const txt = 'Pacote Gramado: R$ 1.890 por pessoa, 5 dias.\n\nFormas de pagamento: Pix ou cartão em até 10x.\n\nCancelamento: até 30 dias antes.'; const r = trechos(txt, 'aceita cartão? parcela?'); assert.match(r, /10x/); });
+t('nome da atendente na mensagem', () => { assert.equal(comNome('Aqui é a {atendente}{, nome}', { nome: 'Ana', atendente_nome: 'Duda' }, T), 'Aqui é a Duda, Ana'); });
+t('preço do material não é barrado', () => { assert.ok(confereIA({ resposta: 'Sai R$ 1.890 por pessoa.', chamar_humano: false }, T, 'Pacote Gramado: R$ 1.890 por pessoa').ok); });
 console.log(`\n${ok} testes ok`);

@@ -40,7 +40,7 @@ $('#abas').onclick = e => {
   $$('#abas button').forEach(x => x.classList.toggle('on', x === b));
   const alvo = b.dataset.aba === 'painel' ? 'painel-aba' : b.dataset.aba;
   $$('.aba').forEach(s => s.hidden = s.id !== alvo);
-  ({ painel: carregaPainel, campanhas: carregaCampanhas, fluxo: carregaFluxo, treinar: carregaTreino, midias: carregaMidias, conexao: carregaConexao, ajustes: carregaAjustes }[b.dataset.aba] || carregaContatos)();
+  ({ painel: carregaPainel, atendentes: carregaAtendentes, campanhas: carregaCampanhas, fluxo: carregaFluxo, treinar: carregaTreino, midias: carregaMidias, conexao: carregaConexao, ajustes: carregaAjustes }[b.dataset.aba] || carregaContatos)();
 };
 
 /* ---------- Kanban ---------- */
@@ -74,12 +74,14 @@ $('#kanban').onclick = e => { const c = e.target.closest('.card'); if (c) abreCo
 /* ---------- conversa ---------- */
 async function abreConversa(id) {
   estado.aberto = id;
+  if (!estado.atendentes) await listaAt();
   const d = await api('/api/contato?id=' + encodeURIComponent(id)), c = d.contato;
   const p = $('#painel'); p.hidden = false;
   p.innerHTML = `<div><div class="pcab">
     <div class="linha"><button class="lnk" data-x>← Voltar</button><b style="flex:1">${esc(c.nome || c.empresa || '+' + c.telefone)}</b></div>
     <p class="sub">+${esc(c.telefone)}${c.empresa && c.nome ? ' · ' + esc(c.empresa) : ''} · origem: ${esc(c.origem || '—')}${c.campanha ? ' (' + esc(c.campanha) + ')' : ''}${c.autorizou_como ? ' · autorizou: ' + esc(c.autorizou_como) : ''}${c.fluxo_id ? ` · roteiro: passo ${c.passo}` : ''}</p>
     <div class="linha">
+      <select data-at style="width:auto">${opcAt(c.atendente_id)}</select>
       <select data-etapa>${Object.entries(ETAPA_NOME).map(([k, v]) => `<option value="${k}"${k === c.etapa ? ' selected' : ''}>${v}</option>`).join('')}</select>
       ${c.optout ? '<span class="tag h">Pediu para sair: o robô não responde</span>' :
         c.bot_ativo ? '<button class="bt verm" data-bot="0">Assumir conversa</button>' : '<button class="bt lima" data-bot="1">Devolver ao robô</button>'}
@@ -94,6 +96,7 @@ async function abreConversa(id) {
   <div class="midiabts"><button class="bt sec" data-mid="video">🎬 Vídeo</button><button class="bt sec" data-mid="voz">🎙️ Seu áudio</button><button class="bt sec" data-mid="apresentacao">📄 Apresentação</button></div>`}</div>`;
   const ch = $('#chat'); ch.scrollTop = ch.scrollHeight;
   p.querySelector('[data-x]').onclick = fechaConversa;
+  p.querySelector('[data-at]').onchange = async e => { await api('/api/contato', { id, atendente_id: e.target.value }); toast('Atendente trocada'); };
   p.querySelector('[data-etapa]').onchange = async e => { await api('/api/contato', { id, etapa: e.target.value }); carregaContatos(); };
   p.querySelector('[data-bot]')?.addEventListener('click', async e => { await api('/api/contato', { id, bot_ativo: e.target.dataset.bot === '1' }); abreConversa(id); carregaContatos(); });
   const f = p.querySelector('[data-env]');
@@ -242,13 +245,56 @@ $('#btRoteiro').onclick = () => editaRoteiro();
 $('#roteiros').onclick = async e => { const d = e.target.dataset; if (d.rot !== undefined) editaRoteiro(+d.rot); if (d.rotx !== undefined && confirm('Apagar este roteiro?')) { roteiros.splice(+d.rotx, 1); await salvaRoteiros(); } };
 $('#fluxoPadrao').onchange = async e => { await api('/api/config', { fluxo_padrao: e.target.value }); toast('Salvo'); };
 
+/* ---------- Atendentes ---------- */
+async function listaAt() { const d = await api('/api/atendentes'); estado.atendentes = d.atendentes; estado.atPadrao = d.padrao; return d; }
+const opcAt = (sel, vazio = 'Sem atendente') => `<option value="">${vazio}</option>${(estado.atendentes || []).map(a => `<option value="${esc(a.id)}"${a.id === sel ? ' selected' : ''}>${esc(a.nome)}${a.nicho ? ' — ' + esc(a.nicho) : ''}</option>`).join('')}`;
+async function carregaAtendentes() {
+  const d = await listaAt();
+  $('#atPadrao').innerHTML = opcAt(d.padrao, 'Nenhuma');
+  $('#listaAt').innerHTML = d.atendentes.map(a => `<div class="cartao"><div class="linha" style="justify-content:space-between;flex-wrap:wrap"><div><b>${esc(a.nome)}</b>${a.nicho ? ' · ' + esc(a.nicho) : ''}${a.id === d.padrao ? ' <span class="tag a">padrão</span>' : ''}<br>
+    <small class="sub">Palavras do nicho: ${esc(a.palavras || '—')}</small></div>
+    <div class="linha"><button class="bt" data-pdf="${a.id}">📄 Subir treinamento</button><button class="lnk" data-eda="${a.id}">Editar</button></div></div>
+    <p class="sub" style="margin-top:8px">Material: ${a.docs.length ? a.docs.map(x => esc(x.nome)).join(', ') + ` (${a.chars < 1000 ? a.chars + " caracteres" : Math.round(a.chars / 1000) + " mil caracteres"})` : 'nenhum ainda'}${a.docs.length ? ` · <button class="lnk" data-limpa="${a.id}">Apagar material</button>` : ''}</p>
+    ${a.resumo ? `<details><summary class="sub" style="cursor:pointer">Ver o que ela aprendeu (resumo)</summary><p style="white-space:pre-wrap;font-size:13.5px">${esc(a.resumo)}</p></details>` : a.docs.length ? '<p class="sub">Resumo indisponível agora (IA fora ou sem cota). Ela usa os trechos do material mesmo assim.</p>' : ''}
+    ${a.instrucoes ? `<p class="sub">Como age: ${esc(a.instrucoes.slice(0, 160))}${a.instrucoes.length > 160 ? '…' : ''}</p>` : ''}</div>`).join('') || '<p class="sub">Nenhuma atendente. Crie a Duda (turismo) e a Lari (beleza), por exemplo.</p>';
+}
+function editaAt(a = { nome: '', nicho: '', instrucoes: '', palavras: '' }) {
+  modal(`<h2>${a.id ? 'Editar' : 'Nova'} atendente</h2><label>Nome</label><input name="nome" value="${esc(a.nome)}" required placeholder="Ex.: Duda">
+    <label>Nicho que ela atende</label><input name="nicho" value="${esc(a.nicho)}" placeholder="Ex.: agências de turismo">
+    <label>Como ela deve agir</label><textarea name="ins" placeholder="Ex.: Simpática e objetiva, fala como quem entende de turismo, sempre puxa para mostrar o vídeo e fechar.">${esc(a.instrucoes)}</textarea>
+    <label>Palavras do nicho (separe por vírgula) — mensagens com elas vão para esta atendente</label><input name="pal" value="${esc(a.palavras)}" placeholder="Ex.: viagem, turismo, excursão, agência, passagem">
+    ${a.id ? '<button type="button" class="lnk" id="apagaAt" style="color:var(--verm)">Apagar atendente</button>' : ''}`, async f => {
+    await api('/api/atendente', { id: a.id, nome: f.nome.value, nicho: f.nicho.value, instrucoes: f.ins.value, palavras: f.pal.value }); carregaAtendentes();
+  });
+  $('#apagaAt')?.addEventListener('click', async () => { if (confirm('Apagar esta atendente e o material dela?')) { await api('/api/atendente/apagar', { id: a.id }); $('#modal').hidden = true; carregaAtendentes(); } });
+}
+function sobeTreino(id) {
+  modal(`<h2>Material de treinamento</h2><p class="sub">Envie o PDF com tudo (o que é, planos, preços, formas de pagamento, regras...). Pode enviar mais de um: eles se somam. Se o PDF for escaneado (só imagem), cole o texto abaixo.</p>
+    <input type="file" name="arq" accept="application/pdf,.pdf,.txt,.md,text/plain"><label>Ou cole o texto</label><textarea name="txt"></textarea><p class="sub" id="progPdf"></p>`, async f => {
+    const arq = f.arq.files[0]; let txt = f.txt.value, nome = 'Texto colado';
+    if (arq) { nome = arq.name; txt = /\.pdf$/i.test(arq.name) || arq.type === 'application/pdf' ? await LerPDF(arq, m => $('#progPdf').textContent = m) : await arq.text(); }
+    if (!txt.trim()) throw new Error('Escolha um arquivo ou cole o texto.');
+    $('#progPdf').textContent = 'Estudando o material… (pode levar até 1 minuto)';
+    const r = await api('/api/atendente/documento', { id, nome, texto: txt });
+    toast(r.estudou ? 'Pronto! Ela estudou o material.' : 'Material salvo. O resumo não saiu agora, mas ela já consulta o material.'); carregaAtendentes();
+  }, 'Enviar e estudar');
+}
+$('#btAt').onclick = () => editaAt();
+$('#atPadrao').onchange = async e => { await api('/api/config', { atendente_padrao: e.target.value }); toast('Salvo'); carregaAtendentes(); };
+$('#listaAt').onclick = async e => {
+  const d = e.target.dataset;
+  if (d.pdf) sobeTreino(d.pdf);
+  if (d.eda) editaAt(estado.atendentes.find(a => a.id === d.eda));
+  if (d.limpa && confirm('Apagar todo o material de treinamento desta atendente?')) { await api('/api/atendente/documento', { id: d.limpa, limpar: true }); carregaAtendentes(); }
+};
+
 /* ---------- Campanhas ---------- */
 const ST_CAMP = { rodando: '▶️ rodando', pausada: '⏸️ pausada', concluida: '✅ concluída' };
 async function carregaCampanhas() {
-  const [d, tr] = await Promise.all([api('/api/campanhas'), api('/api/treino')]), pub = tr.publicado.fluxos || [];
+  const [d, tr] = await Promise.all([api('/api/campanhas'), api('/api/treino'), listaAt()]), pub = tr.publicado.fluxos || [];
   $('#btRodar').hidden = estado.modo === 'real';
   $('#listaCamp').innerHTML = d.campanhas.map(p => `<div class="cartao"><div class="linha" style="justify-content:space-between;flex-wrap:wrap"><div><b>${esc(p.nome)}</b> · ${ST_CAMP[p.status]}<br>
-    <small class="sub">Roteiro: ${esc(pub.find(f => f.id === p.fluxo_id)?.nome || '— (publique um roteiro)')} · até ${p.por_dia}/dia · a cada ${p.intervalo_min}–${p.intervalo_max} min · das ${p.hora_ini}h às ${p.hora_fim}h · IA ${p.usa_ia ? 'ligada' : 'desligada'}</small></div>
+    <small class="sub">Atendente: ${esc((estado.atendentes || []).find(a => a.id === p.atendente_id)?.nome || '—')} · Roteiro: ${esc(pub.find(f => f.id === p.fluxo_id)?.nome || '— (publique um roteiro)')} · até ${p.por_dia}/dia · a cada ${p.intervalo_min}–${p.intervalo_max} min · das ${p.hora_ini}h às ${p.hora_fim}h · IA ${p.usa_ia ? 'ligada' : 'desligada'}</small></div>
     <div class="linha">${p.status === 'rodando' ? `<button class="bt verm" data-pausa="${p.id}">⏸️ Pausar</button>` : `<button class="bt" data-play="${p.id}">▶️ Play</button>`}<button class="bt sec" data-imp="${p.id}">Importar</button><button class="lnk" data-ed="${p.id}">Editar</button></div></div>
     <div class="kpis" style="margin:10px 0 0"><div class="kpi"><b>${p.fila}</b><span>na fila</span></div><div class="kpi"><b>${p.enviados}</b><span>receberam (${p.hoje} hoje)</span></div><div class="kpi"><b>${p.responderam}</b><span>responderam</span></div><div class="kpi"><b>${p.fecharam}</b><span>fecharam</span></div><div class="kpi"><b>${p.sairam}</b><span>pediram para sair</span></div></div></div>`).join('') || '<p class="sub">Nenhuma campanha ainda.</p>';
   estado.campanhas = d.campanhas; estado.roteirosPub = pub;
@@ -256,12 +302,13 @@ async function carregaCampanhas() {
 function editaCampanha(p = { nome: '', fluxo_id: '', por_dia: 15, intervalo_min: 4, intervalo_max: 12, hora_ini: 9, hora_fim: 19, usa_ia: 1 }) {
   modal(`<h2>${p.id ? 'Editar' : 'Nova'} campanha</h2><label>Nome</label><input name="nome" value="${esc(p.nome)}" required placeholder="Ex.: Nail designers BH">
     <label>Roteiro (só aparecem os publicados)</label><select name="fl">${(estado.roteirosPub || []).map(f => `<option value="${esc(f.id)}"${f.id === p.fluxo_id ? ' selected' : ''}>${esc(f.nome)}</option>`).join('')}</select>
+    <label>Atendente</label><select name="at">${opcAt(p.atendente_id)}</select>
     <label>Máximo de contatos por dia (até 50)</label><input name="pd" type="number" min="1" max="50" value="${p.por_dia}">
     <label>Intervalo entre um contato e outro (minutos): mínimo e máximo</label><div class="linha"><input name="imin" type="number" min="2" value="${p.intervalo_min}"><input name="imax" type="number" min="2" value="${p.intervalo_max}"></div>
     <label>Horário de envio (de / até, horário de Brasília)</label><div class="linha"><input name="hi" type="number" min="0" max="23" value="${p.hora_ini}"><input name="hf" type="number" min="1" max="24" value="${p.hora_fim}"></div>
     <label class="ck"><input type="checkbox" name="ia"${p.usa_ia ? ' checked' : ''}> IA responde quando a pessoa sair do roteiro e volta para ele</label>
     <p class="sub">O limite geral de "conversas iniciadas por dia" em Ajustes também vale, somando todas as campanhas.</p>`, async f => {
-    await api('/api/campanha', { id: p.id, nome: f.nome.value, fluxo_id: f.fl.value, por_dia: f.pd.value, intervalo_min: f.imin.value, intervalo_max: f.imax.value, hora_ini: f.hi.value, hora_fim: f.hf.value, usa_ia: f.ia.checked });
+    await api('/api/campanha', { id: p.id, nome: f.nome.value, fluxo_id: f.fl.value, por_dia: f.pd.value, intervalo_min: f.imin.value, intervalo_max: f.imax.value, hora_ini: f.hi.value, hora_fim: f.hf.value, usa_ia: f.ia.checked, atendente_id: f.at.value });
     carregaCampanhas();
   });
 }
@@ -290,7 +337,7 @@ function importa(id) {
     carregaCampanhas();
   }, 'Importar');
 }
-$('#btCamp').onclick = async () => { if (!estado.roteirosPub) await carregaCampanhas(); editaCampanha(); };
+$('#btCamp').onclick = async () => { if (!estado.roteirosPub) await carregaCampanhas(); await listaAt(); editaCampanha(); };
 $('#btRodar').onclick = async () => { await api('/api/teste/campanhas', {}); toast('Rodou: 1 contato por campanha recebeu a abordagem (simulado)'); carregaCampanhas(); };
 $('#listaCamp').onclick = async e => {
   const d = e.target.dataset;
@@ -298,7 +345,7 @@ $('#listaCamp').onclick = async e => {
     if (d.play) { await api('/api/campanha/status', { id: d.play, status: 'rodando' }); toast('Campanha rodando ▶️'); }
     if (d.pausa) { await api('/api/campanha/status', { id: d.pausa, status: 'pausada' }); toast('Campanha pausada'); }
     if (d.imp) return importa(d.imp);
-    if (d.ed) return editaCampanha(estado.campanhas.find(p => p.id === d.ed));
+    if (d.ed) { await listaAt(); return editaCampanha(estado.campanhas.find(p => p.id === d.ed)); }
   } catch (x) { toast(x.message); }
   carregaCampanhas();
 };
@@ -317,6 +364,7 @@ const CAMPOS = [
 ];
 async function carregaTreino() {
   const d = await api('/api/treino'), t = d.rascunho;
+  await listaAt(); const atSel = $('#simAt').value; $('#simAt').innerHTML = opcAt(atSel); 
   $('#simFluxo').innerHTML = '<option value="">Sem roteiro</option>' + (t.fluxos || []).map(f => `<option value="${esc(f.id)}">Roteiro: ${esc(f.nome)}</option>`).join('');
   $('#fTreino').innerHTML = `<h2>Treinamento</h2><p class="sub">${d.publicado_em ? 'Publicado em ' + hora(d.publicado_em) : 'Ainda não publicado: o robô usa o texto padrão.'}</p>
     ${CAMPOS.map(([k, l, tipo]) => `<label>${l}</label>${tipo === 'input' ? `<input name="${k}" value="${esc(t[k])}">` : `<textarea name="${k}">${esc(t[k])}</textarea>`}`).join('')}
@@ -347,7 +395,7 @@ $('#fSim').onsubmit = async e => {
   const historico = simHist.slice(); simHist.push({ direcao: 'in', texto: t }); desenhaSim();
   try {
     await api('/api/treino', Object.fromEntries([...CAMPOS.map(([k]) => [k, $('#fTreino')[k].value]), ['emojis', $('#fTreino').emojis.checked], ['audio_na_saudacao', $('#fTreino').audio_na_saudacao.checked]]));
-    const r = await api('/api/simular', { mensagem: t, historico, nome: $('#simNome').value, fluxo_id: $('#simFluxo').value, passo: simPasso });
+    const r = await api('/api/simular', { mensagem: t, historico, nome: $('#simNome').value, fluxo_id: $('#simFluxo').value, passo: simPasso, atendente_id: $('#simAt').value });
     simPasso = r.novo_passo || 0;
     for (const a of r.acoes) simHist.push({ direcao: 'out', texto: a.tipo === 'texto' ? a.texto : a.tipo === 'video' ? '[vídeo]' : a.tipo === 'voz' ? '[áudio]' : '[apresentação]', regra: r.regra, motivo: r.motivo });
     if (r.pausaria) simHist.push({ direcao: 'out', texto: r.optout ? '(o robô para e não manda mais nada)' : '(o robô pausaria e te avisaria)', regra: r.regra });
@@ -355,7 +403,7 @@ $('#fSim').onsubmit = async e => {
   desenhaSim();
 };
 $('#simLimpa').onclick = () => { simHist = []; simPasso = 0; desenhaSim(); };
-$('#simFluxo').onchange = () => { simHist = []; simPasso = 0; desenhaSim(); };
+$('#simFluxo').onchange = $('#simAt').onchange = () => { simHist = []; simPasso = 0; desenhaSim(); };
 async function carregaSugestoes() {
   const d = await api('/api/sugestoes');
   $('#sugestoes').innerHTML = d.sugestoes.map(s => `<div class="aviso"><small class="sub">Pergunta: ${esc(s.pergunta)}</small><br>Deveria responder: <b>${esc(s.correcao)}</b><br>

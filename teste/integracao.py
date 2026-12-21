@@ -140,6 +140,19 @@ ver('números da campanha', c_['enviados'] == 1 and c_['responderam'] == 1 and c
 req('POST', '/api/campanha/status', {'id': cid, 'status': 'pausada'})
 r = req('POST', '/api/simular', {'mensagem': 'oi', 'historico': [], 'fluxo_id': 'f1', 'passo': 0})[1]
 ver('simulador com roteiro começa pela abordagem', r['regra'] == 'roteiro:Abordagem' and r['novo_passo'] == 1, r)
+# 14) atendentes com material de treinamento
+aid = req('POST', '/api/atendente', {'nome': 'Duda', 'nicho': 'agências de turismo', 'instrucoes': 'simpática', 'palavras': 'viagem, turismo, excursão'})[1]['id']
+req('POST', '/api/atendente', {'nome': 'Lari', 'nicho': 'beleza', 'palavras': 'unha, cílios, salão'})
+r = req('POST', '/api/atendente/documento', {'id': aid, 'nome': 'treino.pdf', 'texto': 'Nosso Link Turismo: R$ 49,90 por mês. Pagamento por Pix ou cartão.\n\nCadastro de viagens e passageiros.'})[1]
+ver('material salvo', r['ok'] and r['chars'] > 40, r)
+ver('arquivo sem texto é recusado', req('POST', '/api/atendente/documento', {'id': aid, 'nome': 'x.pdf', 'texto': '   '})[0] == 400)
+sim('5531900000050', 'Paula', 'oi, tenho uma agência de viagem', 'ev-50')
+d = contato('5531900000050')
+ver('mensagem com palavra do nicho vai para a Duda', d['contato']['atendente_id'] == aid and 'Duda' in ''.join(m['texto'] for m in d['mensagens'] if m['direcao'] == 'out'), d['mensagens'][-1])
+r = req('POST', '/api/simular', {'mensagem': 'quanto custa?', 'historico': [{'direcao': 'out', 'texto': 'Oi'}], 'atendente_id': aid})[1]
+ver('com material próprio, preço não usa a tabela padrão', r['regra'] != 'preco', r)
+ats = req('GET', '/api/atendentes')[1]['atendentes']
+ver('lista de atendentes', len(ats) == 2 and ats[0]['docs'][0]['nome'] == 'treino.pdf')
 # 11) espera antes de responder
 req('POST', '/api/config', {'espera_min': 120, 'espera_max': 120})
 sim('5531900000020', 'Duda', 'oi', 'ev-20')

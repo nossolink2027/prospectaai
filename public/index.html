@@ -28,6 +28,7 @@
   <nav class="abas" id="abas">
     <button data-aba="painel" class="on">Painel</button>
     <button data-aba="conversas">Conversas</button>
+    <button data-aba="atendentes">Atendentes</button>
     <button data-aba="campanhas">Campanhas</button>
     <button data-aba="fluxo">Fluxo</button>
     <button data-aba="treinar">Treinar atendente</button>
@@ -47,6 +48,12 @@
       <button class="bt sec" id="btSimMsg" hidden>Simular mensagem</button>
     </div>
     <div class="kanban" id="kanban"></div>
+  </section>
+
+  <section id="atendentes" class="aba" hidden>
+    <p class="dica">Cada atendente tem nome, nicho, jeito de agir e o <b>material de treinamento</b> (PDF). Ela estuda o material e responde com base nele. Quem chama vai para a atendente cujas <b>palavras do nicho</b> aparecerem na mensagem (ex.: "viagem" → Duda); se nenhuma bater, vai para a atendente padrão. Nas campanhas você escolhe a atendente.</p>
+    <div class="barra"><button class="bt" id="btAt">+ Nova atendente</button><label style="margin:0;align-self:center">Atendente padrão:</label><select id="atPadrao" style="width:auto"></select></div>
+    <div id="listaAt"></div>
   </section>
 
   <section id="campanhas" class="aba" hidden>
@@ -79,7 +86,7 @@
       <div class="cartao sim">
         <h2>Simulador</h2>
         <p class="sub">Testa o rascunho. Nada é enviado.</p>
-        <div class="linha"><input id="simNome" placeholder="Nome do cliente (opcional)"><select id="simFluxo" style="width:auto"><option value="">Sem roteiro</option></select></div>
+        <div class="linha"><input id="simNome" placeholder="Nome do cliente (opcional)"><select id="simFluxo" style="width:auto"><option value="">Sem roteiro</option></select><select id="simAt" style="width:auto"><option value="">Sem atendente</option></select></div>
         <div id="simChat" class="chat"></div>
         <form id="fSim" class="enviar"><input id="simMsg" placeholder="Escreva como se fosse o cliente" autocomplete="off"><button class="bt">Enviar</button></form>
         <button class="lnk" id="simLimpa">Limpar conversa</button>
@@ -114,6 +121,7 @@
   <div id="modal" class="modal" hidden></div>
   <div id="toast" class="toast" hidden></div>
 </div>
+<script src="/js/ler-pdf.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>
